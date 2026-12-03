@@ -88,6 +88,7 @@ td.mono,code{font-family:Consolas,Menlo,monospace}
         </select></div>
       <button class="secondary" onclick="loadRequests()">↻ Обновить</button>
       <button onclick="archiveSelected()">🗄 Архивировать выбранные</button>
+      <span id="selCnt1" style="color:var(--acc);font-weight:600"></span>
     </div>
     <div class="tblwrap"><table>
       <thead><tr><th><input type="checkbox" id="ckAll" style="width:auto" onchange="toggleAll(this)"></th>
@@ -118,6 +119,7 @@ td.mono,code{font-family:Consolas,Menlo,monospace}
       <div><label>Дата по</label><input type="date" id="aTo" onchange="ARCH.page=0;loadArchive()"></div>
       <button class="secondary" onclick="loadArchive()">↻ Обновить</button>
       <button onclick="restoreSelected()">♻ Вернуть из архива</button>
+      <span id="selCnt2" style="color:var(--acc);font-weight:600"></span>
     </div>
     <div class="tblwrap"><table>
       <thead><tr><th><input type="checkbox" id="ckAllA" style="width:auto" onchange="toggleAllA(this)"></th>
@@ -191,7 +193,8 @@ async function loadStats(){
 }
 
 // ------------------------------------------------- очередь / таблица запросов
-const REQ={page:0,total:0};
+const REQ={page:0,total:0,sel:new Set()};   // sel — выбранные чекбоксами id (переживают автообновление)
+const ARCH={page:0,total:0,sel:new Set()};
 const ST_RU={queued:"в очереди",processing:"в работе",done:"выполнен",failed:"ошибка"};
 function esc(x){return String(x??"").replace(/[&<>"]/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));}
 async function fillTokenFilter(){
@@ -202,6 +205,14 @@ async function fillTokenFilter(){
       d.tokens.map(t=>`<option value="${t.id}">${esc(t.name)}</option>`).join("");
     sel.value=cur;
   }catch(e){}
+}
+// удаляем из выделения заявки, которых больше нет в списке (например, после архивации)
+function pruneSel(set,items){const ids=new Set(items.map(r=>r.id));for(const id of[...set])if(!ids.has(id))set.delete(id);}
+function syncSelCount(){
+  const n1=REQ.sel.size,n2=ARCH.sel.size;
+  const b1=$("selCnt1"),b2=$("selCnt2");
+  if(b1)b1.textContent=n1?`выбрано: ${n1}`:"";
+  if(b2)b2.textContent=n2?`выбрано: ${n2}`:"";
 }
 async function loadRequests(){
   if(!ADMIN)return;
@@ -214,10 +225,12 @@ async function loadRequests(){
     if($("fTo").value)p.set("date_to",$("fTo").value);
     const d=await api("/api/admin/requests?"+p);
     REQ.total=d.total;
+    pruneSel(REQ.sel,d.items);   // подсветка чекбоксов не слетает при автообновлении
     $("reqRows").innerHTML=d.items.length?d.items.map(r=>`
       <tr class="row" onclick="openReq('${r.id}')">
         <td onclick="event.stopPropagation()"><input type="checkbox" class="ckReq" data-id="${r.id}"
-             ${["queued","processing"].includes(r.status)?"disabled":""} style="width:auto"></td>
+             ${["queued","processing"].includes(r.status)?"disabled":""}
+             ${REQ.sel.has(r.id)?"checked":""} onchange="onCkReq(this)" style="width:auto"></td>
         <td class="mono">${r.id.slice(0,8)}…${r.in_worker?" <span class='badge b-processing'>●</span>":""}</td>
         <td>${esc(r.token_name||"—")}</td>
         <td><span class="badge b-${r.status}">${ST_RU[r.status]||r.status}</span>${r.status==="failed"&&r.error?` <span title="${esc(r.error)}" style="color:var(--err)">⚠</span>`:""}</td>
@@ -228,13 +241,18 @@ async function loadRequests(){
         <td>${(r.created_at||"").replace("T"," ").slice(5,19)}</td>
         <td>${(r.finished_at||"—").replace?.("T"," ").slice(5,19)??"—"}</td>
       </tr>`).join(""):`<tr><td colspan="10">Нет запросов по выбранному фильтру</td></tr>`;
-    $("ckAll").checked=false;
+    $("ckAll").checked=d.items.length>0&&d.items.every(r=>REQ.sel.has(r.id)||["queued","processing"].includes(r.status));
     const from=REQ.total?REQ.page*limit+1:0,to=Math.min(REQ.page*limit+limit,REQ.total);
     $("reqPageInfo").textContent=`${from}–${to} из ${REQ.total}`;
+    syncSelCount();
     say("reqMsg","",true);
   }catch(e){say("reqMsg","Ошибка загрузки очереди: "+e.message,false);}
 }
-function toggleAll(cb){document.querySelectorAll(".ckReq:not(:disabled)").forEach(c=>c.checked=cb.checked);}
+function onCkReq(cb){cb.checked?REQ.sel.add(cb.dataset.id):REQ.sel.delete(cb.dataset.id);syncSelCount();}
+function toggleAll(cb){
+  document.querySelectorAll(".ckReq:not(:disabled)").forEach(c=>{c.checked=cb.checked;cb.checked?REQ.sel.add(c.dataset.id):REQ.sel.delete(c.dataset.id);});
+  syncSelCount();
+}
 function selectedReqIds(){return [...document.querySelectorAll(".ckReq:checked")].map(c=>c.dataset.id);}
 async function archiveSelected(){
   const ids=selectedReqIds();
@@ -243,6 +261,7 @@ async function archiveSelected(){
   try{
     const r=await api("/api/admin/archive",{method:"POST",body:JSON.stringify({request_ids:ids})});
     say("reqMsg",`✔ В архив помещено: ${r.archived} (файл ${r.archive_file})`);
+    REQ.sel.clear();ARCH.sel.clear();
     REQ.page=0;loadRequests();loadArchive();loadUsers();loadStats();fillTokenFilter();
   }catch(e){say("reqMsg","Ошибка архивации: "+e.message,false);}
 }
@@ -323,7 +342,6 @@ async function openUser(tid){
 }
 
 // ------------------------------------------------------------------- архив
-const ARCH={page:0,total:0};
 async function fillArchiveTokenFilter(){
   try{
     const d=await api("/api/admin/tokens");
@@ -343,9 +361,11 @@ async function loadArchive(){
     if($("aTo").value)p.set("date_to",$("aTo").value);
     const d=await api("/api/admin/archive?"+p);
     ARCH.total=d.total;
+    pruneSel(ARCH.sel,d.items);  // выделение не слетает при перезагрузке секции
     $("archRows").innerHTML=d.items.length?d.items.map(r=>`
       <tr class="row" onclick="openReq('${r.id}')">
-        <td onclick="event.stopPropagation()"><input type="checkbox" class="ckArch" data-id="${r.id}" style="width:auto"></td>
+        <td onclick="event.stopPropagation()"><input type="checkbox" class="ckArch" data-id="${r.id}"
+             ${ARCH.sel.has(r.id)?"checked":""} onchange="onCkArch(this)" style="width:auto"></td>
         <td class="mono">${r.id.slice(0,8)}…</td>
         <td>${esc(r.token_name||"—")}</td>
         <td><span class="badge b-${r.status}">${ST_RU[r.status]||r.status}</span></td>
@@ -355,20 +375,26 @@ async function loadArchive(){
         <td>${(r.archived_at||"").replace("T"," ").slice(5,19)}</td>
         <td class="mono"><a href="/api/admin/archive/files/${encodeURIComponent(r.archive_file)}" target="_blank" onclick="event.stopPropagation()" title="Скачать JSON">${esc((r.archive_file||"").slice(-24))}</a></td>
       </tr>`).join(""):`<tr><td colspan="9">Архив пуст. Отметьте выполненные заявки в таблице очереди и нажмите «Архивировать».</td></tr>`;
-    $("ckAllA").checked=false;
+    $("ckAllA").checked=d.items.length>0&&d.items.every(r=>ARCH.sel.has(r.id));
     const from=ARCH.total?ARCH.page*limit+1:0,to=Math.min(ARCH.page*limit+limit,ARCH.total);
     $("archPageInfo").textContent=`${from}–${to} из ${ARCH.total}`;
+    syncSelCount();
     $("archFiles").innerHTML=(d.files||[]).length?("Файлы архива: "+d.files.map(f=>`<a href="/api/admin/archive/files/${encodeURIComponent(f)}" target="_blank"><code>${esc(f)}</code></a>`).join(" ")).replace(/ /g,"&nbsp;"):"";
     say("archMsg","",true);
   }catch(e){say("archMsg","Ошибка загрузки архива: "+e.message,false);}
 }
-function toggleAllA(cb){document.querySelectorAll(".ckArch").forEach(c=>c.checked=cb.checked);}
+function onCkArch(cb){cb.checked?ARCH.sel.add(cb.dataset.id):ARCH.sel.delete(cb.dataset.id);syncSelCount();}
+function toggleAllA(cb){
+  document.querySelectorAll(".ckArch").forEach(c=>{c.checked=cb.checked;cb.checked?ARCH.sel.add(c.dataset.id):ARCH.sel.delete(c.dataset.id);});
+  syncSelCount();
+}
 async function restoreSelected(){
   const ids=[...document.querySelectorAll(".ckArch:checked")].map(c=>c.dataset.id);
   if(!ids.length){say("archMsg","Отметьте заявки в архиве, которые нужно вернуть в основную таблицу.",false);return;}
   try{
     const r=await api("/api/admin/archive/restore",{method:"POST",body:JSON.stringify({request_ids:ids})});
     say("archMsg",`✔ Возвращено из архива: ${r.restored}`);
+    ARCH.sel.clear();REQ.sel.clear();
     ARCH.page=0;loadArchive();REQ.page=0;loadRequests();loadUsers();
   }catch(e){say("archMsg","Ошибка восстановления: "+e.message,false);}
 }
