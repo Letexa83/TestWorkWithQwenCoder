@@ -14,9 +14,9 @@ from pydantic import BaseModel, Field
 
 from .auth import (extract_bearer, generate_token, hash_token)
 from .config import ConfigStore, LMProfile, Settings
-from .db import DB, new_id
+from .db import DB, new_id, now_iso as now_iso_utc
 from .lm_client import LMStudioClient
-from .worker import QueueWorker
+from .worker import QueueWorker, default_pause_file
 
 BASE_DIR = Path(__file__).resolve().parent
 STATIC_DIR = BASE_DIR / "static"
@@ -62,6 +62,8 @@ class AppState:
         self.store: ConfigStore = None   # type: ignore
         self.db: DB = None               # type: ignore
         self.worker: QueueWorker = None  # type: ignore
+        self.data_dir: Path = Path("data")
+        self.paused_at: Optional[str] = None   # когда поставили на паузу (в этом процессе)
 
 
 def create_app(data_dir: Optional[Path] = None,
@@ -71,6 +73,7 @@ def create_app(data_dir: Optional[Path] = None,
     data_dir = Path(data_dir or os.environ.get("AIGW_DATA_DIR", "./data"))
     config_path = Path(config_path or data_dir / "config.json")
     state = AppState()
+    state.data_dir = data_dir
     state.store = ConfigStore(config_path)
     state.settings = state.store.load()
 
@@ -92,14 +95,30 @@ def create_app(data_dir: Optional[Path] = None,
 
     @asynccontextmanager
     async def lifespan(_: FastAPI):
+        # пауза, выставленная до рестарта (файл-флаг), восстанавливается в БД
+        if state.worker is None:
+            pf = os.environ.get("AIGW_PAUSE_FILE", "") or \
+                default_pause_file(state.data_dir)
+            if pf and os.path.exists(pf):
+                state.db.set_paused(True)
         # сироты после рестарта: processing без исполнителя -> failed,
-        # иначе worker никогда их не подхватит и чат будет вечно ждать
-        orphans = state.db.mark_orphan_failed()
-        if orphans:
-            print(f"[aigw] Закрыто прерванных заявок (processing -> failed): {orphans}")
+        # иначе worker никогда их не подхватит и чат будет вечно ждать.
+        # На паузе наоборот — возвращаем их в очередь.
+        if state.db.is_paused():
+            n = state.db.return_processing_to_queue(
+                "Шлюз на паузе: заявка возвращена в очередь")
+            if n:
+                print(f"[aigw] Пауза: {n} активных заявок возвращено в очередь")
+        else:
+            orphans = state.db.mark_orphan_failed()
+            if orphans:
+                print(f"[aigw] Закрыто прерванных заявок (processing -> failed): {orphans}")
         if start_worker:
             state.worker = QueueWorker(state.db, lambda: state.settings,
-                                       client_factory=client_factory)
+                                       client_factory=client_factory,
+                                       pause_file=os.environ.get(
+                                           "AIGW_PAUSE_FILE",
+                                           default_pause_file(state.data_dir)))
             state.worker.start()
         yield
         if state.worker:
@@ -141,6 +160,60 @@ def create_app(data_dir: Optional[Path] = None,
         prof = state.settings.active()
         return {"status": "ok", "profile": prof.name,
                 "lm_studio_url": prof.base_url}
+
+    # ------------------------------------------------------- состояние шлюза
+    def _gateway_state() -> dict:
+        """Текущее состояние шлюза (пауза) + сводка очереди."""
+        paused = state.db.is_paused()
+        if paused and not state.paused_at:
+            # пауза могла быть восстановлена из БД/файла после рестарта
+            state.paused_at = now_iso_utc()
+        if not paused:
+            state.paused_at = None
+        st = state.db.stats()
+        return {
+            "paused": paused,
+            "state": "paused" if paused else "running",
+            "paused_at": state.paused_at,
+            "queue_length": st.get("queued", 0),
+            "processing": st.get("processing", 0),
+            "suspended": st.get("suspended", 0),
+            "active_request_id": state.worker.current_request_id
+                                 if state.worker else None,
+            "avg_queue_seconds_today": state.db.avg_queue_time_today().get(
+                "avg_queue_seconds", 0),
+        }
+
+    @app.get("/api/gateway/status")
+    def gateway_status(_: dict = Depends(require_admin)):
+        """Статус шлюза через администраторский ключ доступа.
+
+        paused=true -> приём заявок работает, отправка в LLM остановлена.
+        """
+        return _gateway_state()
+
+    @app.post("/api/admin/pause")
+    def gateway_pause(_: dict = Depends(require_admin)):
+        """Поставить шлюз на паузу: заявки принимаются только в очередь,
+        отправка в LLM останавливается; активная заявка возвращается в
+        конец очереди (попытка не засчитывается)."""
+        state.db.set_paused(True)
+        state.paused_at = now_iso_utc()
+        if state.worker:
+            state.worker.resume_drain()   # мгновенно прерываем ожидание цикла
+        n = state.db.return_processing_to_queue(
+            "Шлюз на паузе: заявка возвращена в очередь")
+        state.db.refresh_positions()
+        return {**_gateway_state(), "returned_to_queue": n}
+
+    @app.post("/api/admin/resume")
+    def gateway_resume(_: dict = Depends(require_admin)):
+        """Снять шлюз с паузы: очередь снова отправляется в LLM (FIFO)."""
+        state.db.set_paused(False)
+        state.paused_at = None
+        if state.worker:
+            state.worker.resume_drain()   # сразу подхватить очередь
+        return _gateway_state()
 
     @app.post("/api/query", status_code=202)
     def submit_query(q: QueryIn, tok: dict = Depends(require_user)):

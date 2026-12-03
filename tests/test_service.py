@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import asyncio
+import os
 import json
 import sys
 import tempfile
@@ -850,6 +851,130 @@ class TestInjectionAndTimings(GatewayTest):
         code, body = self.req("POST", "/api/admin/archive/delete",
                               json={"request_ids": [rid]}, headers=A)
         self.assertEqual((code, body["deleted"]), (200, 0))
+
+
+class TestGatewayPause(unittest.TestCase):
+    """Пауза шлюза: приём заявок -> только очередь; отправка в LLM стоит."""
+
+    def setUp(self):
+        self.lm = ThreadingHTTPServer(("127.0.0.1", 0), FakeLM)
+        threading.Thread(target=self.lm.serve_forever, daemon=True).start()
+        lm_url = f"http://127.0.0.1:{self.lm.server_address[1]}/v1"
+        self.tmp = tempfile.TemporaryDirectory()
+        data_dir = Path(self.tmp.name)
+        app = create_app(data_dir=data_dir, config_path=data_dir / "config.json",
+                         start_worker=False,
+                         client_factory=lambda s: LMStudioClient(s.active()))
+        self.state = app.state.s
+        st = self.state.settings
+        st.active().base_url = lm_url
+        st.active().api_key = "lm-secret"
+        st.admin_token = "admin-test"
+        self.state.store.save(st)
+        self.pause_file = str(data_dir / "gateway.paused")
+        self.worker = QueueWorker(self.state.db, lambda: self.state.settings,
+                                  client_factory=lambda s: LMStudioClient(s.active()),
+                                  pause_file=self.pause_file)
+        self.worker.start()
+        transport = httpx.ASGITransport(app=app)
+
+        async def _mk():
+            self.client = httpx.AsyncClient(transport=transport,
+                                            base_url="http://gateway")
+        run(_mk())
+        time.sleep(0.3)
+        _, body = self.req("POST", "/api/admin/tokens", json={"name": "pause"},
+                           headers={"Authorization": "Bearer admin-test"})
+        self.H = {"Authorization": f"Bearer {body['token']}"}
+        self.A = {"Authorization": "Bearer admin-test"}
+
+    def tearDown(self):
+        self.worker.stop()
+        run(self.client.aclose())
+        self.lm.shutdown()
+        self.tmp.cleanup()
+
+    def req(self, method, path, **kw):
+        async def _r():
+            r = await self.client.request(method, path, **kw)
+            try:
+                return r.status_code, r.json()
+            except Exception:
+                return r.status_code, {"text": r.text}
+        return run(_r())
+
+    def wait_done(self, rid, timeout=20):
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            _, res = self.req("GET", f"/api/query/{rid}", headers=self.H)
+            if res["status"] in ("done", "failed"):
+                return res
+            time.sleep(0.3)
+        self.fail(f"заявка {rid} не завершилась за {timeout}s")
+
+    def test_18_pause_accepts_only_to_queue(self):
+        # пауза через API (админский ключ)
+        code, g = self.req("POST", "/api/admin/pause", headers=self.A)
+        self.assertEqual(code, 200, g)
+        self.assertTrue(g["paused"])
+        # статус шлюза
+        code, g = self.req("GET", "/api/gateway/status", headers=self.A)
+        self.assertEqual(code, 200, g)
+        self.assertTrue(g["paused"])
+        self.assertEqual(g["state"], "paused")
+        # заявка принимается и становится в очередь, но НЕ уходит в LLM
+        n_before = len(LM_LOG)
+        code, body = self.req("POST", "/api/query",
+                              json={"prompt": "пока на паузе"}, headers=self.H)
+        self.assertEqual(code, 202, body)
+        rid = body["request_id"]
+        _, pos = self.req("GET", f"/api/query/{rid}/position", headers=self.H)
+        self.assertIsNotNone(pos.get("position"))
+        time.sleep(2.0)   # worker успел бы обработать, если бы не пауза
+        _, res = self.req("GET", f"/api/query/{rid}", headers=self.H)
+        self.assertEqual(res["status"], "queued", res)
+        self.assertEqual(len(LM_LOG), n_before, "во время паузы запросы в LLM уходить не должны")
+        # без админ-ключа доступ к управлению паузой запрещён
+        code, _ = self.req("POST", "/api/admin/pause", headers=self.H)
+        self.assertIn(code, (401, 403))
+        code, _ = self.req("GET", "/api/gateway/status", headers=self.H)
+        self.assertIn(code, (401, 403))
+
+    def test_19_resume_processes_and_pause_survives_restart(self):
+        # ставим на паузу, добавляем заявку, снимаем -> она обрабатывается
+        self.req("POST", "/api/admin/pause", headers=self.A)
+        _, body = self.req("POST", "/api/query",
+                           json={"prompt": "после паузы"}, headers=self.H)
+        rid = body["request_id"]
+        time.sleep(1.0)
+        code, g = self.req("POST", "/api/admin/resume", headers=self.A)
+        self.assertEqual(code, 200, g)
+        self.assertFalse(g["paused"])
+        self.assertEqual(g["state"], "running")
+        res = self.wait_done(rid)
+        self.assertEqual(res["status"], "done", res)
+        self.assertTrue(res["response"])
+        # файл-флаг паузы создан при pause и удалён при resume
+        self.req("POST", "/api/admin/pause", headers=self.A)
+        self.assertTrue(os.path.exists(self.pause_file))
+        # «рестарт»: новый worker с той же БД подхватывает паузу из файла/БД
+        self.worker.stop()
+        w2 = QueueWorker(self.state.db, lambda: self.state.settings,
+                         client_factory=lambda s: LMStudioClient(s.active()),
+                         pause_file=self.pause_file)
+        self.assertTrue(w2.is_paused())
+        _, body = self.req("POST", "/api/query",
+                           json={"prompt": "простой"}, headers=self.H)
+        rid2 = body["request_id"]
+        w2.start()
+        time.sleep(1.5)
+        _, res = self.req("GET", f"/api/query/{rid2}", headers=self.H)
+        self.assertEqual(res["status"], "queued", res)
+        w2.set_paused(False)
+        res = self.wait_done(rid2)
+        self.assertEqual(res["status"], "done", res)
+        self.assertFalse(os.path.exists(self.pause_file))
+        self.worker = w2   # для tearDown
 
 
 if __name__ == "__main__":

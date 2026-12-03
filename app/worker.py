@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import json
+import os
 import threading
 import time
 from typing import Callable, Optional
@@ -18,20 +19,56 @@ from .db import DB
 from .lm_client import LMStudioClient, LMStudioError
 from .prompt_guard import analyze_prompt
 
+PAUSE_FILE_ENV = "AIGW_PAUSE_FILE"   # путь к файлу-флагу паузы (для нескольких процессов)
+
+
+def default_pause_file(data_dir: str) -> str:
+    return os.path.join(str(data_dir), "gateway.paused")
+
 
 class QueueWorker(threading.Thread):
     def __init__(self, db: DB,
                  settings_getter: Callable[[], Settings],
-                 client_factory: Optional[Callable[[Settings], LMStudioClient]] = None):
+                 client_factory: Optional[Callable[[Settings], LMStudioClient]] = None,
+                 pause_file: Optional[str] = None):
         super().__init__(daemon=True, name="queue-worker")
         self.db = db
         self.settings_getter = settings_getter
         self.client_factory = client_factory or (lambda s: LMStudioClient(s.active()))
         self._stop = threading.Event()
         self.current_request_id: Optional[str] = None
+        # файл-флаг паузы: переживает рестарт сервиса; при AIGW_PAUSE_FILE=""
+        # используется только флаг процесса (однопроцессный запуск)
+        self.pause_file = pause_file if pause_file is not None \
+            else os.environ.get(PAUSE_FILE_ENV, "")
 
     def stop(self) -> None:
         self._stop.set()
+
+    # ------------------------------------------------------------- пауза
+    def _paused_by_file(self) -> bool:
+        return bool(self.pause_file) and os.path.exists(self.pause_file)
+
+    def set_paused(self, paused: bool) -> None:
+        self.db.set_paused(paused)
+        if self.pause_file:
+            try:
+                if paused:
+                    with open(self.pause_file, "w", encoding="utf-8") as f:
+                        f.write(time.strftime("%Y-%m-%dT%H:%M:%S"))
+                elif os.path.exists(self.pause_file):
+                    os.remove(self.pause_file)
+            except OSError:
+                pass  # файловый флаг вторичен, основной — БД
+
+    def is_paused(self) -> bool:
+        # источник истины — БД; файл-флаг учитывается, если он есть
+        return self.db.is_paused() or self._paused_by_file()
+
+    def resume_drain(self) -> None:
+        """После снятия с паузы мгновенно подхватить очередь (без ожидания poll)."""
+        self._stop.set()      # прерываем ожидание цикла
+        self._stop.clear()
 
     # ------------------------------------------------------------------
     def run(self) -> None:
@@ -46,6 +83,14 @@ class QueueWorker(threading.Thread):
     def step_once(self) -> bool:
         """Один шаг обработки. True — если что-то реально обработано."""
         settings = self.settings_getter()
+        # Пауза шлюза: приём заявок продолжается, отправка в LLM стоит.
+        # Активные (processing) заявки возвращаются в конец очереди, чтобы
+        # не «зависнуть» в обработке навсегда.
+        if self.is_paused():
+            n = self.db.return_processing_to_queue(
+                "Шлюз на паузе: заявка возвращена в очередь")
+            self._update_positions()
+            return n > 0
         # next_queued атомарно помечает заявку processing и не отдаёт
         # следующую, пока есть незавершённая — строго по одному запросу.
         req = self.db.next_queued()

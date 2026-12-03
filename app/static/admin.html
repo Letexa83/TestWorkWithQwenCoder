@@ -39,7 +39,11 @@ td.mono,code{font-family:Consolas,Menlo,monospace}
 <body>
 <header>
   <h1>🛠 Распределитель запросов ИИ — админ-панель</h1>
-  <div id="login"><input id="adminToken" type="password" placeholder="Админ-токен"><button onclick="login()">Войти</button></div>
+  <div style="display:flex;align-items:center;gap:10px">
+    <span id="gwBadge" title="Состояние шлюза">—</span>
+    <button id="pauseBtn" class="secondary" onclick="togglePause()" disabled>⏸ Пауза</button>
+    <div id="login"><input id="adminToken" type="password" placeholder="Админ-токен"><button onclick="login()">Войти</button></div>
+  </div>
 </header>
 <main>
   <section class="card"><h2>Токены доступа</h2>
@@ -148,8 +152,9 @@ let ADMIN="";
 const $=id=>document.getElementById(id);
 function hdr(){return {"Authorization":"Bearer "+ADMIN,"Content-Type":"application/json"};}
 async function api(path,opt={}){opt.headers=hdr();const r=await fetch(path,opt);
-  const d=await r.json().catch(()=>({}));if(!r.ok)throw new Error(d.detail||r.status);return d;}
-function login(){ADMIN=$("adminToken").value.trim();loadSettings(false).then(()=>{loadTokens();loadStats();fillTokenFilter();fillArchiveTokenFilter();loadRequests();loadUsers();loadArchive();}).catch(e=>alert("Ошибка входа: "+e.message));}
+  const txt=await r.text();let d={};try{d=txt?JSON.parse(txt):{}}catch(e){}
+  if(!r.ok)throw new Error(typeof d.detail==="string"?d.detail:(d.detail?JSON.stringify(d.detail):(d.message||r.status)));return d;}
+function login(){ADMIN=$("adminToken").value.trim();loadSettings(false).then(()=>{loadTokens();loadStats();loadGateway();fillTokenFilter();fillArchiveTokenFilter();loadRequests();loadUsers();loadArchive();}).catch(e=>alert("Ошибка входа: "+e.message));}
 function say(el,msg,ok=true){$(el).textContent=msg;$(el).className="msg "+(ok?"ok":"err");}
 
 async function loadSettings(keepSelection=true){
@@ -221,6 +226,26 @@ async function loadStats(){
    <tr><td>Ошибок</td><td><b>${s.failed}</b></td></tr>
    ${aq}
    <tr><td>Токенов всего</td><td><b>${s.tokens_total}</b> (prompt ${s.tokens_prompt} + completion ${s.tokens_completion})</td></tr></table>`;
+}
+
+// ------------------------------------------------------- пауза шлюза
+async function loadGateway(){
+  if(!ADMIN)return;
+  let g;try{g=await api("/api/gateway/status");}catch(e){return;}
+  const b=$("gwBadge"),btn=$("pauseBtn");btn.disabled=false;
+  if(g.paused){
+    b.innerHTML=`<span style="background:#7a3b00;color:#ffd9a0;padding:3px 10px;border-radius:12px;font-size:13px">⏸ ПАУЗА — заявки только в очередь</span>`;
+    btn.textContent="▶ Снять с паузы";
+  }else{
+    b.innerHTML=`<span style="background:#123f24;color:#8fe3ad;padding:3px 10px;border-radius:12px;font-size:13px">▶ Работает</span>`;
+    btn.textContent="⏸ Пауза";
+  }
+  b.title=`В очереди: ${g.queue_length}, в работе: ${g.processing}`+(g.paused_at?`, на паузе с ${g.paused_at}`:"");
+}
+async function togglePause(){
+  const g=await api("/api/gateway/status");
+  await api(g.paused?"/api/admin/resume":"/api/admin/pause",{method:"POST"});
+  loadGateway();loadStats().catch(()=>{});loadRequests().catch(()=>{});
 }
 
 // ------------------------------------------------- очередь / таблица запросов
@@ -480,6 +505,7 @@ function archPage(dir){
 // автообновление: статистика, очередь, пользователи (аналитика), токены (область доступа)
 setInterval(()=>{if(!ADMIN)return;
   loadStats().catch(()=>{});
+  loadGateway().catch(()=>{});
   loadRequests().catch(()=>{});
   loadUsers().catch(()=>{});
   loadTokens().catch(()=>{});

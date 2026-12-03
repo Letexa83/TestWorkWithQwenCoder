@@ -90,6 +90,12 @@ CREATE TABLE IF NOT EXISTS archive_batches (
     payload      TEXT NOT NULL             -- полный снимок заявок в формате JSON
 );
 
+-- Служебные ключ-значения (состояние шлюза: пауза и т.п.)
+CREATE TABLE IF NOT EXISTS gateway_state (
+    key   TEXT PRIMARY KEY,
+    value TEXT
+);
+
 CREATE INDEX IF NOT EXISTS ix_requests_status ON requests(status);
 CREATE INDEX IF NOT EXISTS ix_requests_created ON requests(created_at);
 """
@@ -511,6 +517,30 @@ class DB:
             (attempts, error, now_iso(), rid),
         )
         self.refresh_positions()  # заявка ушла из очереди -> сдвиг номеров
+
+    # ------------------------------------------------------ пауза шлюза
+    def set_paused(self, paused: bool) -> None:
+        """Состояние паузы хранится в БД — переживает рестарт сервиса."""
+        self.execute(
+            "INSERT INTO gateway_state(key, value) VALUES('paused', ?) "
+            "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            ("1" if paused else "0",))
+
+    def is_paused(self) -> bool:
+        row = self.one(
+            "SELECT value FROM gateway_state WHERE key='paused'")
+        return bool(row) and row["value"] == "1"
+
+    def return_processing_to_queue(self, reason: str) -> int:
+        """Пауза: активные заявки возвращаются в конец очереди.
+
+        Возвращает количество возвращённых заявок.
+        """
+        rows = self.query(
+            "SELECT id FROM requests WHERE status='processing'")
+        for r in rows:
+            self.requeue(r["id"], 0, reason)  # attempts=0: пауза не «съедает» попытки
+        return len(rows)
 
     def stats(self) -> dict[str, Any]:
         out: dict[str, Any] = {}
