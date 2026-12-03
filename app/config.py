@@ -25,7 +25,8 @@ class LMProfile:
     api_key: str = ""            # ключ доступа к LM Studio (если задан в LM Studio)
     model: str = ""              # имя модели по умолчанию (пусто — модель на сервере)
     temperature: float = 0.7
-    max_tokens: int = 1024
+    max_tokens: int = 8192       # лимит длины ОТВЕТА модели (0 = не ограничивать;
+                                 # малое значение обрезает ответы — «обрезанный текст»)
     timeout: float = 300.0       # таймаут ожидания ответа LLM, сек
     active: bool = False
 
@@ -38,7 +39,9 @@ class Settings:
     admin_token: str = ""                  # токен для админ-API (выдача токенов/настройки)
     max_attempts: int = 3                  # попыток отправки запроса в LM Studio
     poll_interval: float = 0.5             # периодичность цикла очереди, сек
-    context_max_messages: int = 20         # пар истории диалога, передаваемых в LLM
+    context_max_messages: int = 200        # пар истории диалога, передаваемых в LLM
+                                           # (контекст собирается целиком; ограничение
+                                           # — страховка от переполнения окна модели)
     profiles: list[LMProfile] = field(default_factory=list)
     active_profile: str = "default"
 

@@ -22,14 +22,15 @@ CREATE TABLE IF NOT EXISTS requests (
     id             TEXT PRIMARY KEY,
     token_id       TEXT NOT NULL REFERENCES tokens(id),
     conversation_id TEXT,                 -- диалог (контекст для LLM)
-    messages       TEXT,                  -- JSON: отправленные в LLM сообщения
-    prompt         TEXT NOT NULL,
+    messages       TEXT,                  -- JSON: ПОЛНЫЙ контекст, отправленный в LLM
+    prompt         TEXT NOT NULL,         -- промпт пользователя (целиком)
+    prompt_full    TEXT,                  -- полная копия промпта (диагностика)
     model          TEXT,
     status         TEXT NOT NULL,          -- queued | processing | done | failed
     position       INTEGER,                -- номер в очереди (считает worker)
     attempts       INTEGER NOT NULL DEFAULT 0,
     error          TEXT,
-    response       TEXT,
+    response       TEXT,                   -- ответ LLM (целиком, без усечения)
     created_at     TEXT NOT NULL,
     started_at     TEXT,
     finished_at    TEXT,
@@ -51,6 +52,7 @@ CREATE TABLE IF NOT EXISTS archived_requests (
     token_id       TEXT,
     conversation_id TEXT,
     prompt         TEXT,
+    prompt_full    TEXT,                  -- полная копия промпта (диагностика)
     model          TEXT,
     status         TEXT,
     attempts       INTEGER,
@@ -98,12 +100,28 @@ class DB:
         self.conn.commit()
 
     def _migrate(self) -> None:
-        """Мягкая миграция старых БД: добавить колонки диалогов, если их нет."""
+        """Мягкая миграция старых БД: добавить новые колонки, если их нет."""
         cols = {r["name"] for r in self.query("PRAGMA table_info(requests)")}
         if "conversation_id" not in cols:
             self.execute("ALTER TABLE requests ADD COLUMN conversation_id TEXT")
         if "messages" not in cols:
             self.execute("ALTER TABLE requests ADD COLUMN messages TEXT")
+        # полные тексты для диагностики (могут отсутствовать в старых БД)
+        if "prompt_full" not in cols:
+            self.execute("ALTER TABLE requests ADD COLUMN prompt_full TEXT")
+        acols = ({r["name"] for r in self.query("PRAGMA table_info(archived_requests)")}
+                 if self.has_table("archived_requests") else set())
+        if acols and "prompt_full" not in acols:
+            self.execute("ALTER TABLE archived_requests ADD COLUMN prompt_full TEXT")
+
+    def mark_orphan_failed(self) -> int:
+        """До старта worker'а: processing-заявки без исполнителя — сироты
+        после рестарта сервиса. Помечаем failed, чтобы UI не висел вечно."""
+        cur = self.execute(
+            "UPDATE requests SET status='failed', error='Прервано остановкой сервиса', "
+            "finished_at=? WHERE status='processing'", (now_iso(),))
+        self.conn.commit()
+        return cur.rowcount
 
     @property
     def conn(self) -> sqlite3.Connection:
@@ -175,10 +193,13 @@ class DB:
     def add_request(self, rid: str, token_id: str, prompt: str,
                     model: Optional[str],
                     conversation_id: Optional[str] = None) -> None:
+        # prompt_full — полная копия промпта для диагностики; prompt может
+        # обрезаться старыми версиями схемы, этот столбец не трогаем никогда.
         self.execute(
-            "INSERT INTO requests(id, token_id, conversation_id, prompt, model, "
-            "status, created_at) VALUES(?,?,?,?,?,?,?)",
-            (rid, token_id, conversation_id, prompt, model, "queued", now_iso()),
+            "INSERT INTO requests(id, token_id, conversation_id, prompt, "
+            "prompt_full, model, status, created_at) VALUES(?,?,?,?,?,?,?,?)",
+            (rid, token_id, conversation_id, prompt, prompt, model,
+             "queued", now_iso()),
         )
 
     def get_request(self, rid: str) -> Optional[dict[str, Any]]:
@@ -238,9 +259,12 @@ class DB:
                      (messages_json, rid))
 
     def mark_done(self, rid: str, response: str, tp: int, tc: int) -> None:
+        """done — только при непустом ответе (защита от «выполнено без ответа»)."""
+        if not (response or "").strip():
+            raise ValueError("Пустой ответ LLM нельзя сохранять как done")
         self.execute(
-            "UPDATE requests SET status='done', response=?, tokens_prompt=?, "
-            "tokens_completion=?, tokens_total=?, error=NULL, finished_at=? "
+            "UPDATE requests SET status='done', response=?, prompt_full=COALESCE(prompt_full, prompt), "
+            "tokens_prompt=?, tokens_completion=?, tokens_total=?, error=NULL, finished_at=? "
             "WHERE id=?",
             (response, tp, tc, tp + tc, now_iso(), rid),
         )
@@ -399,7 +423,8 @@ class DB:
             if row["status"] in ("queued", "processing"):
                 raise ValueError(f"Заявка {rid[:8]} ещё в очереди ({row['status']}), "
                                  f"архивировать можно только done/failed")
-            cols = ["id", "token_id", "conversation_id", "prompt", "model",
+            row["prompt_full"] = row.get("prompt_full") or row.get("prompt")
+            cols = ["id", "token_id", "conversation_id", "prompt", "prompt_full", "model",
                     "status", "attempts", "error", "response", "created_at",
                     "started_at", "finished_at", "tokens_prompt",
                     "tokens_completion", "tokens_total", "messages"]
@@ -454,8 +479,8 @@ class DB:
     def restore_requests(self, rids: list[str]) -> list[dict[str, Any]]:
         """Вернуть заявки из архива в основную таблицу."""
         restored: list[dict[str, Any]] = []
-        cols = ["id", "token_id", "conversation_id", "prompt", "model",
-                "status", "attempts", "error", "response", "created_at",
+        cols = ["id", "token_id", "conversation_id", "prompt", "prompt_full",
+                "model", "status", "attempts", "error", "response", "created_at",
                 "started_at", "finished_at", "tokens_prompt",
                 "tokens_completion", "tokens_total", "messages"]
         with self.tx() as c:

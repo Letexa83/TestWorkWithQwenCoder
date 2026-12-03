@@ -28,7 +28,7 @@ class TokenCreate(BaseModel):
 
 
 class QueryIn(BaseModel):
-    prompt: str = Field(min_length=1)
+    prompt: str = Field(min_length=1, max_length=200_000)  # сохраняется целиком
     model: Optional[str] = None
     conversation_id: Optional[str] = None   # продолжение диалога (контекст LLM)
 
@@ -47,7 +47,7 @@ class ProfileIn(BaseModel):
     api_key: str = ""
     model: str = ""
     temperature: float = 0.7
-    max_tokens: int = 1024
+    max_tokens: int = 8192
     timeout: float = 300.0
 
 
@@ -104,6 +104,11 @@ def create_app(data_dir: Optional[Path] = None,
 
     @asynccontextmanager
     async def lifespan(_: FastAPI):
+        # сироты после рестарта: processing без исполнителя -> failed,
+        # иначе worker никогда их не подхватит и чат будет вечно ждать
+        orphans = state.db.mark_orphan_failed()
+        if orphans:
+            print(f"[aigw] Закрыто прерванных заявок (processing -> failed): {orphans}")
         if start_worker:
             state.worker = QueueWorker(state.db, lambda: state.settings,
                                        client_factory=client_factory)
@@ -410,6 +415,12 @@ def create_app(data_dir: Optional[Path] = None,
                 req["llm_messages"] = _json.loads(req["messages"])
             except Exception:
                 req["llm_messages"] = None
+        else:
+            req["llm_messages"] = None
+        # промпт целиком: приоритет у полной копии (для старых записей)
+        if req.get("prompt_full"):
+            req["prompt"] = req["prompt_full"]
+        req.pop("prompt_full", None)
         req.pop("messages", None)
         return req
 

@@ -75,6 +75,16 @@ class QueueWorker(threading.Thread):
                 raise LMStudioError("LM Studio вернул пустой ответ")
             self.db.mark_done(req["id"], result["text"],
                               result["tokens_prompt"], result["tokens_completion"])
+            if result.get("truncated"):
+                # ответ обрезан лимитом max_tokens — фиксируем для диагностики
+                prof = settings.active()
+                note = f"max_tokens={getattr(prof, 'max_tokens', '?')}"
+                self.db.execute(
+                    "UPDATE requests SET error=? WHERE id=?",
+                    (f"Ответ обрезан лимитом модели ({note}, "
+                     f"stop_reason={result.get('stop_reason')}). "
+                     "Увеличьте max_tokens в профиле LM Studio.",
+                     req["id"]))
             if req.get("conversation_id"):
                 self.db.touch_conversation(req["conversation_id"])
         except LMStudioError as e:
