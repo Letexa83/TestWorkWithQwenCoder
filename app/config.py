@@ -98,8 +98,21 @@ class ConfigStore:
                 os.unlink(tmp)
 
     def _bootstrap(self) -> Settings:
-        """Первый запуск: создать конфиг; admin token — из env или случайный."""
-        admin = os.environ.get("AIGW_ADMIN_TOKEN", "")
+        """Первый запуск: создать конфиг; admin token — из env (или случайный)."""
+        import secrets
+        admin = os.environ.get("AIGW_ADMIN_TOKEN", "").strip()
+        if not admin:
+            admin = "aigw-admin-" + secrets.token_urlsafe(18)
         s = Settings(admin_token=admin,
                      profiles=[LMProfile(name="default", active=True)])
         return s
+
+    def reload(self) -> Settings:
+        """Перечитать config.json с диска (если файла нет — создать заново)."""
+        with self._lock:
+            if not self.path.exists():
+                s = self._bootstrap()
+                self._save_unlocked(s)
+                return s
+            with open(self.path, "r", encoding="utf-8") as f:
+                return Settings.from_dict(json.load(f))

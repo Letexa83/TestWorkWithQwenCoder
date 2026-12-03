@@ -58,6 +58,20 @@ def create_app(data_dir: Optional[Path] = None,
     state = AppState()
     state.store = ConfigStore(config_path)
     state.settings = state.store.load()
+
+    def _ensure_admin_token(s: Settings) -> None:
+        """Админ-токен не может быть пустым: берём из env, иначе генерируем."""
+        if s.admin_token:
+            return
+        import secrets
+        env_admin = os.environ.get("AIGW_ADMIN_TOKEN", "").strip()
+        s.admin_token = env_admin or ("aigw-admin-" + secrets.token_urlsafe(18))
+        state.store.save(s)
+        print(f"[aigw] Админ-токен не задан через AIGW_ADMIN_TOKEN.")
+        print(f"[aigw] Сгенерирован случайный админ-токен (сохранён в {config_path}):\n"
+              f"[aigw]   {s.admin_token}")
+
+    _ensure_admin_token(state.settings)
     db_path = state.settings.db_path or str(data_dir / "service.db")
     state.db = DB(db_path)
 
@@ -87,6 +101,11 @@ def create_app(data_dir: Optional[Path] = None,
 
     def require_admin(authorization: Optional[str] = Header(None)) -> dict:
         token = extract_bearer(authorization)
+        if not state.settings.admin_token:      # конфиг мог измениться извне
+            try:
+                state.settings = state.store.reload()
+            except Exception:
+                pass
         admin = state.settings.admin_token
         if not admin:
             raise HTTPException(503, "Админ-токен не задан (AIGW_ADMIN_TOKEN)")
