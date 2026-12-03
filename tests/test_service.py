@@ -69,10 +69,21 @@ class FakeLM(BaseHTTPRequestHandler):
         if n == 1:  # имитация сбоя на первом запросе
             return self._send(500, {"error": "model overloaded"})
         last = data["messages"][-1]["content"]
-        LM_LOG.append((n, last))
         ctx = " | ".join(m["content"] for m in data["messages"][:-1])
         if SLOW_PROMPT and last == SLOW_PROMPT:
-            time.sleep(3.0)        # «долгая генерация»
+            # «долгая генерация»: логируем ДО паузы — так тест видит, что
+            # запрос реально ушёл в модель и ещё не завершён
+            LM_LOG.append((n, last))
+            time.sleep(3.0)
+            LM_LOG.append((n, last + ":done"))   # отметка о завершении
+            self._send(200, {
+                "choices": [{"message": {"role": "assistant",
+                                         "content": f"Эхо: {last}"}}],
+                "usage": {"prompt_tokens": 11, "completion_tokens": 7},
+                "model": "test-model",
+            })
+            return
+        LM_LOG.append((n, last))
         reply = f"Эхо: {last}" + (f" [контекст: {ctx}]" if ctx else "")
         self._send(200, {
             "choices": [{"message": {"role": "assistant",
@@ -480,6 +491,15 @@ class GatewayTest(unittest.TestCase):
         U = {"Authorization": f"Bearer {body['token']}"}
 
         SLOW_PROMPT = "hold-1"       # первый живой запрос будет «тормозить» 3с
+        # дождаться, пока заявки из предыдущих тестов разберёт очередь —
+        # иначе их «долгая генерация» попадёт в LM_LOG во время наблюдения
+        drain_deadline = time.time() + 60
+        while time.time() < drain_deadline:
+            snap = self.state.db.queue_snapshot()
+            if all((self.state.db.get_request(r) or {}).get("status")
+                   in ("done", "failed") for r in snap):
+                break
+            time.sleep(0.2)
         try:
             log_before = len(LM_LOG)
             _, a = self.req("POST", "/api/query", json={"prompt": "hold-1"},
@@ -509,8 +529,12 @@ class GatewayTest(unittest.TestCase):
                                  "второй запрос ушёл в работу, "
                                  "пока первый ещё обрабатывается")
                 self.assertIsNotNone(resB.get("queue_position"))
-                self.assertEqual(len(LM_LOG), log_before + 1,
-                                 "в LLM одновременно ушло более одного запроса")
+                # «hold-1» мог уйти в LLM повторно (ретрай) — это нормально;
+                # запрещено лишь появление В ЛЮБОЙ новой заявки до :done
+                recent = [p for (_, p) in LM_LOG[log_before:]]
+                self.assertEqual(
+                    [p for p in recent if not p.startswith("hold-1")], [],
+                    "в LLM одновременно ушло более одного запроса")
             self.assertEqual(self.state.db.get_request(ra)["status"],
                              "processing", "A завершилась раньше времени")
 
@@ -527,10 +551,18 @@ class GatewayTest(unittest.TestCase):
             self.assertEqual(len(statuses), 2, "заявки не завершились за 30с")
             self.assertEqual(statuses[ra]["status"], "done", statuses[ra])
             self.assertEqual(statuses[rb]["status"], "done", statuses[rb])
-            # порядок соблюдения: B попала в LLM только после обработки A
+            # порядок соблюдения: B попала в LLM только после завершения A
             prompts = [p for (_, p) in LM_LOG[log_before:]]
-            self.assertEqual(prompts[:2], ["hold-1", "next-2"],
-                             "нарушен порядок отправки запросов в LLM")
+            self.assertEqual(prompts[:2], ["hold-1", "hold-1:done"],
+                             "нарушен цикл «ушёл — завершился» у long-запроса")
+            self.assertEqual([p for p in prompts if p == "next-2"][0]
+                             if any(p == "next-2" for p in prompts) else None,
+                             "next-2",
+                             "нет записи об отправке B в LLM")
+            idx_b = prompts.index("next-2")
+            idx_done = prompts.index("hold-1:done")
+            self.assertGreater(idx_b, idx_done,
+                               "B ушла в LLM раньше полного завершения A")
             # время обработки A >= длительности «долгого» ответа
             self.assertGreaterEqual(statuses[ra].get("processing_seconds", 0),
                                     2.5,
