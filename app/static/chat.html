@@ -125,22 +125,48 @@ async function send(){
   if(!needToken())return;
   try{await ensureConv();if(!convId)return;}catch(e){add("bot","<span class='err'>"+escapeHtml(e.message)+"</span>");return;}
   add("user",escapeHtml(text));$("prompt").value="";busy=true;$("sendBtn").disabled=true;
+  let st=status("Отправка запроса...");
   try{
     // 1. отправить запрос (с conversation_id -> сервер приложит весь контекст) -> получить ИД
     const q=await api("/api/query",{method:"POST",body:JSON.stringify({prompt:text,conversation_id:convId})});
-    const st=status(`ИД запроса: ${q.request_id} · позиция в очереди: ${q.queue_position}`);
-    // 2. опрашивать очередь/результат
+    const rid=q.request_id;
+    st.textContent=`ИД запроса: ${rid} · позиция в очереди: ${q.queue_position}`;
+    // 2. опрашивать очередь/результат (до терминального статуса с ответом)
+    let lastStatus=null;
     while(true){
       await sleep(700);
-      const res=await api("/api/query/"+q.request_id);
+      let res;
+      try{res=await api("/api/query/"+rid);}
+      catch(e){st.textContent="⚠ "+e.message+" — повторный опрос...";continue;}
+      lastStatus=res.status;
       if(res.status==="queued"){st.textContent=`Ожидание... позиция в очереди: ${res.queue_position}`;}
       else if(res.status==="processing"){st.textContent="🤖 Обрабатывается моделью (с учётом контекста диалога)...";}
-      else if(res.status==="done"){st.remove();
-        add("bot",escapeHtml(res.response)+tokensMeta(res.tokens));break;}
-      else if(res.status==="failed"){st.remove();add("bot",`<span class='err'>Ошибка после ${res.attempts} попыток:</span> ${escapeHtml(res.error||"")}`);break;}
+      else if(res.status==="done"){
+        const hasResp=res.response && String(res.response).trim().length>0;
+        if(!hasResp){
+          // защита от «выполнено без ответа»: не показываем пустой ответ как результат
+          st.textContent="⚠ Статус «выполнено», но ответ LLM пуст — запрашиваю историю диалога...";
+          let fixed=false;
+          try{
+            const d=await api("/api/conversations/"+convId);
+            const mine=d.messages.filter(m=>m.request_id===rid);
+            for(const m of mine){if(m.role==="assistant"&&m.content&&m.content.trim()){
+              st.remove();add("bot",escapeHtml(m.content)+tokensMeta(m.tokens));fixed=true;break;}}
+          }catch{}
+          if(fixed)break;
+          st.remove();
+          add("bot","<span class='err'>Ответ LLM пуст (запрос "+rid.slice(0,8)+" отмечен выполненным без текста).</span> <span class='meta'>Проверьте карточку заявки в админ-панели и лог LM Studio.</span>");
+          break;
+        }
+        st.remove();
+        const meta=`<div class='meta'>ИД: ${rid.slice(0,8)}${res.processing_seconds?` · обработка ${res.processing_seconds}s`:""}</div>`;
+        add("bot",escapeHtml(res.response)+tokensMeta(res.tokens)+meta);
+        break;
+      }
+      else if(res.status==="failed"){st.remove();add("bot",`<span class='err'>Ошибка после ${res.attempts} попыток:</span> ${escapeHtml(res.error||"")} <span class='meta'>(ИД: ${rid.slice(0,8)})</span>`);break;}
     }
     loadConvs();
-  }catch(e){status("");add("bot","<span class='err'>"+escapeHtml(e.message)+"</span>");}
+  }catch(e){status("Ошибка клиента: "+e.message);add("bot","<span class='err'>"+escapeHtml(e.message)+"</span>");}
   busy=false;$("sendBtn").disabled=false;$("prompt").focus();
 }
 

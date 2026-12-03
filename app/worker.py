@@ -45,13 +45,14 @@ class QueueWorker(threading.Thread):
     def step_once(self) -> bool:
         """Один шаг обработки. True — если что-то реально обработано."""
         settings = self.settings_getter()
+        # next_queued атомарно помечает заявку processing и не отдаёт
+        # следующую, пока есть незавершённая — строго по одному запросу.
         req = self.db.next_queued()
         if req is None:
             self._update_positions()
             return False
 
         rid = req["id"]
-        self.db.mark_processing(rid)
         self.current_request_id = rid
         self._update_positions()
 
@@ -62,10 +63,16 @@ class QueueWorker(threading.Thread):
             if req.get("conversation_id"):
                 history = self.db.history_messages(
                     req["conversation_id"], settings.context_max_messages)
+                history = history + [{"role": "user", "content": req["prompt"]}]
                 self.db.set_messages(req["id"], json.dumps(
                     history, ensure_ascii=False))
             result = client.chat(req["prompt"], model=req.get("model"),
                                  messages=history or None)
+            text = (result.get("text") or "").strip()
+            if not text:
+                # пустой ответ LLM — это не результат: заявка вернётся
+                # в конец очереди и будет повторена (как ошибка)
+                raise LMStudioError("LM Studio вернул пустой ответ")
             self.db.mark_done(req["id"], result["text"],
                               result["tokens_prompt"], result["tokens_completion"])
             if req.get("conversation_id"):

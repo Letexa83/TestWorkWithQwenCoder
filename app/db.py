@@ -185,10 +185,35 @@ class DB:
         return self.one("SELECT * FROM requests WHERE id=?", (rid,))
 
     def next_queued(self) -> Optional[dict[str, Any]]:
-        return self.one(
-            "SELECT * FROM requests WHERE status='queued' ORDER BY created_at ASC "
-            "LIMIT 1"
-        )
+        """Взять первую queued-заявку и АТОМАРНО пометить её processing.
+
+        UPDATE ... WHERE id=(...) LIMIT 1 в одной транзакции гарантирует,
+        что заявка не будет выдана дважды (несколько worker'ов / повторный
+        вход в цикл). Если есть незавершённая ('processing') заявка —
+        следующая НЕ отдаётся: новый запрос не уходит в LLM, пока
+        предыдущий полностью не обработан.
+        """
+        with self.tx() as c:
+            busy = c.execute(
+                "SELECT id FROM requests WHERE status='processing'").fetchone()
+            if busy:
+                return None
+            row = c.execute(
+                "SELECT * FROM requests WHERE status='queued' "
+                "ORDER BY created_at ASC, rowid ASC LIMIT 1").fetchone()
+            if not row:
+                return None
+            req = dict(row)
+            c.execute(
+                "UPDATE requests SET status='processing', started_at=?, "
+                "position=NULL WHERE id=? AND status='queued'",
+                (now_iso(), req["id"]))
+            check = c.execute("SELECT status FROM requests WHERE id=?",
+                              (req["id"],)).fetchone()
+            if not check or check[0] != "processing":
+                return None
+            req["status"] = "processing"
+            return req
 
     def queue_snapshot(self) -> list[str]:
         """ID всех заявок в порядке очереди (queued + processing первым)."""
@@ -495,18 +520,38 @@ class DB:
         return rows
 
     def history_messages(self, cid: str, limit: int = 20) -> list[dict[str, str]]:
-        """Последние completed сообщения диалога в хронологическом порядке."""
+        """Последние completed сообщения диалога в хронологическом порядке.
+
+        Порядок: created_at + rowid (created_at с точностью до секунды может
+        совпадать у соседних сообщений — сортировка только по нему иногда
+        переставляла реплики местами и портила контекст LLM).
+        Включает и архивные сообщения диалога.
+        """
         rows = self.query(
-            "SELECT prompt, response FROM requests "
+            "SELECT prompt, response, created_at FROM requests "
             "WHERE conversation_id=? AND status='done' AND response IS NOT NULL "
-            "ORDER BY finished_at DESC LIMIT ?", (cid, limit),
+            "ORDER BY created_at DESC, rowid DESC LIMIT ?", (cid, limit),
         )
+        arch_limit = max(limit - len(rows), 0)
+        if arch_limit and self.has_table("archived_requests"):
+            arch = self.query(
+                "SELECT prompt, response, created_at FROM archived_requests "
+                "WHERE conversation_id=? AND status='done' "
+                "AND response IS NOT NULL "
+                "ORDER BY created_at DESC, rowid DESC LIMIT ?",
+                (cid, arch_limit))
+            rows = arch + rows  # архив — более старые
         msgs: list[dict[str, str]] = []
         for r in reversed(rows):
             msgs.append({"role": "user", "content": r["prompt"]})
             if r["response"]:
                 msgs.append({"role": "assistant", "content": r["response"]})
         return msgs
+
+    def has_table(self, name: str) -> bool:
+        return bool(self.one(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name=?",
+            (name,)))
 
     def conversation_requests(self, cid: str) -> list[dict[str, Any]]:
         return self.query(

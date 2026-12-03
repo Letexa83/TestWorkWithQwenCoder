@@ -236,14 +236,32 @@ def create_app(data_dir: Optional[Path] = None,
             "status": req["status"],
             "conversation_id": req.get("conversation_id"),
             "created_at": req["created_at"],
+            "started_at": req.get("started_at"),
             "finished_at": req["finished_at"],
             "attempts": req["attempts"],
         }
+        # диагностика: сколько длилась обработка (сек) и объём контекста LLM
+        try:
+            if req.get("started_at") and req.get("finished_at"):
+                t0 = datetime.fromisoformat(req["started_at"])
+                t1 = datetime.fromisoformat(req["finished_at"])
+                out["processing_seconds"] = round((t1 - t0).total_seconds(), 2)
+        except Exception:
+            pass
         if req["status"] == "done":
-            out["response"] = req["response"]
+            resp = req["response"] or ""
+            out["response"] = resp
+            out["response_present"] = bool(resp.strip())
+            out["response_length"] = len(resp)
             out["tokens"] = {"prompt": req["tokens_prompt"],
                              "completion": req["tokens_completion"],
                              "total": req["tokens_total"]}
+            if req.get("messages"):
+                try:
+                    import json as _json
+                    out["context_messages"] = len(_json.loads(req["messages"]))
+                except Exception:
+                    pass
         elif req["status"] == "failed":
             out["error"] = req["error"]
         else:

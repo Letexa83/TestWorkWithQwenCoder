@@ -11,19 +11,23 @@ import tempfile
 import threading
 import time
 import unittest
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from typing import Optional
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 import httpx
 
+from app.config import Settings
 from app.lm_client import LMStudioClient
 from app.main import create_app
 from app.worker import QueueWorker
 import chat_client
 
 FAIL_FIRST = {"n": 0}
+LM_LOG: list = []                                # (seq, prompt) — все запросы в LLM
+SLOW_PROMPT = ""                                 # если задан — такой запрос «тормозит»
 
 
 class FakeLM(BaseHTTPRequestHandler):
@@ -31,6 +35,10 @@ class FakeLM(BaseHTTPRequestHandler):
 
     Первый запрос падает (проверка повторных попыток), дальше отвечает эхом.
     Проверяет заголовок Authorization (ключ доступа к LM Studio).
+    Если content последнего сообщения == SLOW_PROMPT — ответ задерживается
+    на 3 секунды (имитация долгой генерации; проверка, что второй запрос
+    не уходит в LLM, пока первый не завершён). Все запросы логируются в
+    LM_LOG для проверки порядка и одновременности.
     """
 
     def log_message(self, *a):
@@ -57,11 +65,15 @@ class FakeLM(BaseHTTPRequestHandler):
             return self._send(401, {"error": "bad key"})
         data = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         FAIL_FIRST["n"] += 1
-        if FAIL_FIRST["n"] == 1:  # имитация сбоя на первом запросе
+        n = FAIL_FIRST["n"]
+        if n == 1:  # имитация сбоя на первом запросе
             return self._send(500, {"error": "model overloaded"})
-        prompt = data["messages"][-1]["content"]
+        last = data["messages"][-1]["content"]
+        LM_LOG.append((n, last))
         ctx = " | ".join(m["content"] for m in data["messages"][:-1])
-        reply = f"Эхо: {prompt}" + (f" [контекст: {ctx}]" if ctx else "")
+        if SLOW_PROMPT and last == SLOW_PROMPT:
+            time.sleep(3.0)        # «долгая генерация»
+        reply = f"Эхо: {last}" + (f" [контекст: {ctx}]" if ctx else "")
         self._send(200, {
             "choices": [{"message": {"role": "assistant",
                                      "content": reply}}],
@@ -77,7 +89,7 @@ def run(coro):
 class GatewayTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.lm = HTTPServer(("127.0.0.1", 0), FakeLM)
+        cls.lm = ThreadingHTTPServer(("127.0.0.1", 0), FakeLM)
         threading.Thread(target=cls.lm.serve_forever, daemon=True).start()
         cls.lm_url = f"http://127.0.0.1:{cls.lm.server_address[1]}/v1"
 
@@ -280,6 +292,9 @@ class GatewayTest(unittest.TestCase):
         r1 = wait(q1["request_id"])
         self.assertEqual(r1["status"], "done", r1)
         self.assertNotIn("контекст", r1["response"])  # первый ход — без истории
+        # в LLM ушло ровно одно сообщение (дубль промпта запрещён)
+        self.assertEqual(r1.get("context_messages"), 1,
+                         "первый запрос диалога содержит дублированное сообщение")
 
         # сообщение 2 — сервер должен приложить историю (ход 1) к запросу
         _, q2 = self.req("POST", "/api/query",
@@ -287,8 +302,16 @@ class GatewayTest(unittest.TestCase):
                                "conversation_id": cid}, headers=U)
         r2 = wait(q2["request_id"])
         self.assertEqual(r2["status"], "done", r2)
-        self.assertIn("[контекст: меня зовем Вася]", r2["response"],
-                      "история диалога не передана в LLM")
+        self.assertIn("[контекст: меня зовем Вася | Эхо: меня зовем Вася]",
+                      r2["response"],
+                      "история диалога не передана в LLM полностью")
+        self.assertEqual(r2.get("context_messages"), 3,
+                         "во второй запрос должно уйти 3 сообщения (u,a,u)")
+        # диагностические поля ответа
+        self.assertTrue(r2.get("response_present"))
+        self.assertGreater(r2.get("response_length", 0), 0)
+        self.assertIsNotNone(r2.get("started_at"))
+        self.assertIsInstance(r2.get("processing_seconds"), (int, float))
 
         # история доступна через API диалога
         code, d = self.req("GET", f"/api/conversations/{cid}", headers=U)
@@ -344,7 +367,6 @@ class GatewayTest(unittest.TestCase):
                 break
             time.sleep(0.5)
         self.assertEqual(len(done_ids), 3, "заявки не обработались")
-
         # нельзя архивировать заявку, которой нет — просто не попадёт в архив
         code, _ = self.req("POST", "/api/admin/archive",
                            json={"request_ids": ["нет-такого-id"]}, headers=A)
@@ -447,6 +469,106 @@ class GatewayTest(unittest.TestCase):
                              json={"request_ids": [pend["request_id"]]},
                              headers=A)
         self.assertEqual(code, 400, "разрешили архивировать живую очередь")
+
+    # ------------------------------------- строгая последовательная обработка
+    def test_09_strictly_sequential(self):
+        """Второй запрос НЕ уходит в LLM, пока первый полностью не обработан."""
+        global SLOW_PROMPT
+        A = {"Authorization": "Bearer admin-test"}
+        _, body = self.req("POST", "/api/admin/tokens", json={"name": "Seq"},
+                           headers=A)
+        U = {"Authorization": f"Bearer {body['token']}"}
+
+        SLOW_PROMPT = "hold-1"       # первый живой запрос будет «тормозить» 3с
+        try:
+            log_before = len(LM_LOG)
+            _, a = self.req("POST", "/api/query", json={"prompt": "hold-1"},
+                            headers=U)
+            ra = a["request_id"]
+            # дождаться, пока заявка A уйдёт в FakeLM и зависнет там
+            deadline = time.time() + 20
+            while time.time() < deadline:
+                row = self.state.db.get_request(ra) or {}
+                if row.get("status") == "processing" \
+                        and len(LM_LOG) > log_before:
+                    break
+                time.sleep(0.1)
+            self.assertGreater(len(LM_LOG), log_before,
+                               "заявка A не отправлена в LM Studio")
+            self.assertEqual(self.state.db.get_request(ra)["status"],
+                             "processing")
+
+            # A ещё обрабатывается (FakeLM тормозит) — подаём B
+            _, b = self.req("POST", "/api/query", json={"prompt": "next-2"},
+                            headers=U)
+            rb = b["request_id"]
+            for _ in range(10):  # ~2 сек наблюдения за очередью
+                time.sleep(0.2)
+                _, resB = self.req("GET", f"/api/query/{rb}", headers=U)
+                self.assertEqual(resB["status"], "queued",
+                                 "второй запрос ушёл в работу, "
+                                 "пока первый ещё обрабатывается")
+                self.assertIsNotNone(resB.get("queue_position"))
+                self.assertEqual(len(LM_LOG), log_before + 1,
+                                 "в LLM одновременно ушло более одного запроса")
+            self.assertEqual(self.state.db.get_request(ra)["status"],
+                             "processing", "A завершилась раньше времени")
+
+            deadline = time.time() + 30
+            statuses = {}
+            while time.time() < deadline and len(statuses) < 2:
+                for rid in (ra, rb):
+                    if rid in statuses:
+                        continue
+                    _, res = self.req("GET", f"/api/query/{rid}", headers=U)
+                    if res["status"] in ("done", "failed"):
+                        statuses[rid] = res
+                time.sleep(0.3)
+            self.assertEqual(len(statuses), 2, "заявки не завершились за 30с")
+            self.assertEqual(statuses[ra]["status"], "done", statuses[ra])
+            self.assertEqual(statuses[rb]["status"], "done", statuses[rb])
+            # порядок соблюдения: B попала в LLM только после обработки A
+            prompts = [p for (_, p) in LM_LOG[log_before:]]
+            self.assertEqual(prompts[:2], ["hold-1", "next-2"],
+                             "нарушен порядок отправки запросов в LLM")
+            # время обработки A >= длительности «долгого» ответа
+            self.assertGreaterEqual(statuses[ra].get("processing_seconds", 0),
+                                    2.5,
+                                    "processing_seconds меньше паузы модели")
+        finally:
+            SLOW_PROMPT = ""
+
+    # ------------------------------------------------ пустой ответ LLM
+    def test_10_empty_llm_response_not_done(self):
+        """Пустой ответ модели не помечается 'done с пустым полем' — ретрай/ошибка."""
+        from app.config import LMProfile
+        from app.db import DB
+        from app.lm_client import LMStudioClient
+
+        class EmptyLM(LMStudioClient):
+            def chat(self, prompt, model=None, system=None, messages=None):
+                return {"text": "", "tokens_prompt": 5,
+                        "tokens_completion": 0, "model": "m"}
+
+        with tempfile.TemporaryDirectory() as td:
+            db = DB(Path(td) / "t.db")
+            db.add_token("tk", "empty", "hash-empty")
+            db.add_request("r1", "tk", "запрос", None)
+            st = Settings(max_attempts=2, poll_interval=0.01,
+                          profiles=[LMProfile(name="default", active=True)],
+                          active_profile="default")
+            w = QueueWorker(db, lambda: st,
+                            client_factory=lambda s: EmptyLM(s.active()))
+            w.step_once()   # попытка 1 -> пусто -> requeue
+            r = db.get_request("r1")
+            self.assertEqual(r["status"], "queued",
+                             "пустой ответ переведён в done без текста")
+            self.assertEqual(r["attempts"], 1)
+            self.assertIn("пустой", (r["error"] or "").lower())
+            w.step_once()   # попытка 2 = max_attempts -> failed
+            r = db.get_request("r1")
+            self.assertEqual(r["status"], "failed")
+            self.assertEqual(r["response"], None)
 
 
 if __name__ == "__main__":

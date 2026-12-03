@@ -27,8 +27,9 @@ class LMStudioClient:
              messages: Optional[list[dict[str, str]]] = None) -> dict[str, Any]:
         """Отправить запрос, вернуть dict(text, tokens_prompt, tokens_completion, model).
 
-        messages — готовый список сообщений диалога [{"role","content"}, ...];
-        если передан, prompt используется только как метка для БД.
+        messages — готовый список сообщений диалога [{\"role\",\"content\"}, ...],
+        ВКЛЮЧАЯ последнее сообщение пользователя. Если передан — промпт
+        повторно не добавляется (иначе в LLM уходило бы двойное сообщение).
         Бросает LMStudioError при любой ошибке — worker поставит заявку
         обратно в очередь.
         """
