@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import sqlite3
 import threading
+from contextlib import contextmanager
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
@@ -116,10 +117,9 @@ class DB:
         return c
 
     def execute(self, sql: str, params: tuple = ()) -> sqlite3.Cursor:
-        with self._init_lock:
-            cur = self.conn.execute(sql, params)
-            self.conn.commit()
-            return cur
+        cur = self.conn.execute(sql, params)
+        self.conn.commit()
+        return cur
 
     def executescript(self, sql: str) -> None:
         self.conn.executescript(sql)
@@ -132,6 +132,22 @@ class DB:
     def one(self, sql: str, params: tuple = ()) -> Optional[dict[str, Any]]:
         row = self.conn.execute(sql, params).fetchone()
         return dict(row) if row else None
+
+    @contextmanager
+    def tx(self):
+        """Транзакция: несколько изменений атомарно (BEGIN IMMEDIATE — блокировка
+        записи для других потоков/соединений до commit)."""
+        with self._init_lock:
+            c = self.conn
+            while c.in_transaction:
+                c.rollback()  # на случай leftover-транзакции от executescript
+            c.execute("BEGIN IMMEDIATE")
+            try:
+                yield c
+                c.commit()
+            except Exception:
+                c.rollback()
+                raise
 
     # ------------------------------------------------------------------ tokens
     def add_token(self, tid: str, name: str, token_hash: str) -> None:
@@ -344,8 +360,15 @@ class DB:
         """Перенести заявки из requests в archived_requests. Возвращает строки."""
         moved: list[dict[str, Any]] = []
         ts = now_iso()
+        with self.tx() as c:
+            return self._archive_locked(c, rids, ts, archive_file)
+
+    def _archive_locked(self, c, rids, ts, archive_file):
+        moved: list[dict[str, Any]] = []
         for rid in rids:
-            row = self.get_request(rid)
+            cur = c.execute("SELECT * FROM requests WHERE id=?", (rid,))
+            r = cur.fetchone()
+            row = dict(r) if r else None
             if not row:
                 continue
             if row["status"] in ("queued", "processing"):
@@ -355,21 +378,22 @@ class DB:
                     "status", "attempts", "error", "response", "created_at",
                     "started_at", "finished_at", "tokens_prompt",
                     "tokens_completion", "tokens_total", "messages"]
-            vals = [row.get(c) for c in cols]
-            self.execute(
+            vals = [row.get(cn) for cn in cols]
+            c.execute(
                 "INSERT OR REPLACE INTO archived_requests(" +
                 ",".join(cols) + ", archived_at, archive_file) "
                 "VALUES(" + ",".join(["?"] * len(cols)) + ",?,?)",
                 tuple(vals) + (ts, archive_file),
             )
-            self.execute("DELETE FROM requests WHERE id=?", (rid,))
+            c.execute("DELETE FROM requests WHERE id=?", (rid,))
             moved.append(row)
         # чистим диалоги, в которых не осталось сообщений
         for cid in {m.get("conversation_id") for m in moved if m.get("conversation_id")}:
-            left = self.one("SELECT COUNT(*) c FROM requests WHERE conversation_id=?",
-                            (cid,))
-            if left and left["c"] == 0:
-                self.execute("DELETE FROM conversations WHERE id=?", (cid,))
+            left = c.execute(
+                "SELECT COUNT(*) AS cc FROM requests WHERE conversation_id=?",
+                (cid,)).fetchone()
+            if left and left[0] == 0:
+                c.execute("DELETE FROM conversations WHERE id=?", (cid,))
         return moved
 
     def list_archived(self, token_id: Optional[str] = None,
@@ -409,21 +433,28 @@ class DB:
                 "status", "attempts", "error", "response", "created_at",
                 "started_at", "finished_at", "tokens_prompt",
                 "tokens_completion", "tokens_total", "messages"]
-        for rid in rids:
-            row = self.get_archived(rid)
-            if not row:
-                continue
-            vals = [row.get(c) for c in cols]
-            self.execute(
-                "INSERT OR REPLACE INTO requests(" + ",".join(cols) + ") VALUES("
-                + ",".join(["?"] * len(cols)) + ")", tuple(vals))
-            self.execute("DELETE FROM archived_requests WHERE id=?", (rid,))
-            if row.get("conversation_id"):
-                conv = self.get_conversation(row["conversation_id"])
-                if not conv:  # диалог был удалён вместе с историей — воссоздаём
-                    self.create_conversation(row["conversation_id"],
-                                             row["token_id"] or "", None)
-            restored.append(row)
+        with self.tx() as c:
+            for rid in rids:
+                r = c.execute("SELECT * FROM archived_requests WHERE id=?",
+                              (rid,)).fetchone()
+                row = dict(r) if r else None
+                if not row:
+                    continue
+                vals = [row.get(cn) for cn in cols]
+                c.execute(
+                    "INSERT OR REPLACE INTO requests(" + ",".join(cols) + ") VALUES("
+                    + ",".join(["?"] * len(cols)) + ")", tuple(vals))
+                c.execute("DELETE FROM archived_requests WHERE id=?", (rid,))
+                if row.get("conversation_id"):
+                    conv = c.execute("SELECT id FROM conversations WHERE id=?",
+                                     (row["conversation_id"],)).fetchone()
+                    if not conv:  # диалог удалён вместе с историей — воссоздаём
+                        c.execute(
+                            "INSERT INTO conversations(id, token_id, title, "
+                            "created_at, updated_at) VALUES(?,?,?,?,?)",
+                            (row["conversation_id"], row["token_id"] or "", None,
+                             now_iso(), now_iso()))
+                restored.append(row)
         return restored
 
     # ---------------------------------------------------------- conversations

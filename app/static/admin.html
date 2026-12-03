@@ -404,7 +404,13 @@ function archPage(dir){
   ARCH.page=next;loadArchive();
 }
 
-setInterval(()=>{if(ADMIN){loadStats().catch(()=>{});loadRequests().catch(()=>{});}},5000);
+// автообновление: статистика, очередь, пользователи (аналитика), токены (область доступа)
+setInterval(()=>{if(!ADMIN)return;
+  loadStats().catch(()=>{});
+  loadRequests().catch(()=>{});
+  loadUsers().catch(()=>{});
+  loadTokens().catch(()=>{});
+},5000);
 </script>
 </body>
 </html>
