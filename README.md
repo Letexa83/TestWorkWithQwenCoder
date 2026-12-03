@@ -56,11 +56,19 @@ pip install -r requirements.txt
 ```bash
 # Ubuntu
 AIGW_ADMIN_TOKEN=мой-секретный-админ-токен python -m app.run --host 0.0.0.0 --port 8000
+
 # Windows (PowerShell)
 $env:AIGW_ADMIN_TOKEN="мой-секретный-админ-токен"; python -m app.run --port 8000
 ```
 
 Данные (`config.json`, `service.db`) — в `~/.aigw` (или `--data-dir DIR`).
+
+> **Важно про админ-токен:** он читается один раз при первом запуске и сохраняется
+> в `~/.aigw/config.json`. Если переменная окружения не задана, сервис сам
+> сгенерирует случайный админ-токен и напечатает его в консоль (он также лежит
+> в `config.json`, поле `admin_token`). Чтобы сменить токен после первого запуска —
+> отредактируйте `config.json` и перезапустите сервис.
+
 Swagger: `http://<IP-сервера>:8000/docs`. В LM Studio включите **Serve as
 Model → Local Server** (по умолчанию порт 1234).
 
