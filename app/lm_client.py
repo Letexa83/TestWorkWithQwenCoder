@@ -23,20 +23,26 @@ class LMStudioClient:
         return h
 
     def chat(self, prompt: str, model: Optional[str] = None,
-             system: Optional[str] = None) -> dict[str, Any]:
+             system: Optional[str] = None,
+             messages: Optional[list[dict[str, str]]] = None) -> dict[str, Any]:
         """Отправить запрос, вернуть dict(text, tokens_prompt, tokens_completion, model).
 
+        messages — готовый список сообщений диалога [{"role","content"}, ...];
+        если передан, prompt используется только как метка для БД.
         Бросает LMStudioError при любой ошибке — worker поставит заявку
         обратно в очередь.
         """
         p = self.profile
-        messages = []
+        msgs: list[dict[str, str]] = []
         if system:
-            messages.append({"role": "system", "content": system})
-        messages.append({"role": "user", "content": prompt})
+            msgs.append({"role": "system", "content": system})
+        if messages:
+            msgs.extend(messages)
+        else:
+            msgs.append({"role": "user", "content": prompt})
         payload = {
             "model": model or p.model or "local-model",
-            "messages": messages,
+            "messages": msgs,
             "temperature": p.temperature,
             "max_tokens": p.max_tokens,
             "stream": False,

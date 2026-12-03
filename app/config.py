@@ -38,6 +38,7 @@ class Settings:
     admin_token: str = ""                  # токен для админ-API (выдача токенов/настройки)
     max_attempts: int = 3                  # попыток отправки запроса в LM Studio
     poll_interval: float = 0.5             # периодичность цикла очереди, сек
+    context_max_messages: int = 20         # пар истории диалога, передаваемых в LLM
     profiles: list[LMProfile] = field(default_factory=list)
     active_profile: str = "default"
 

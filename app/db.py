@@ -20,6 +20,8 @@ CREATE TABLE IF NOT EXISTS tokens (
 CREATE TABLE IF NOT EXISTS requests (
     id             TEXT PRIMARY KEY,
     token_id       TEXT NOT NULL REFERENCES tokens(id),
+    conversation_id TEXT,                 -- диалог (контекст для LLM)
+    messages       TEXT,                  -- JSON: отправленные в LLM сообщения
     prompt         TEXT NOT NULL,
     model          TEXT,
     status         TEXT NOT NULL,          -- queued | processing | done | failed
@@ -35,8 +37,18 @@ CREATE TABLE IF NOT EXISTS requests (
     tokens_total   INTEGER
 );
 
+CREATE TABLE IF NOT EXISTS conversations (
+    id         TEXT PRIMARY KEY,
+    token_id   TEXT NOT NULL REFERENCES tokens(id),
+    title      TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
 CREATE INDEX IF NOT EXISTS ix_requests_status ON requests(status);
 CREATE INDEX IF NOT EXISTS ix_requests_created ON requests(created_at);
+CREATE INDEX IF NOT EXISTS ix_requests_conv ON requests(conversation_id);
+CREATE INDEX IF NOT EXISTS ix_conversations_token ON conversations(token_id);
 """
 
 
@@ -52,6 +64,15 @@ class DB:
         self._init_lock = threading.Lock()
         self._inited = False
         self.executescript(SCHEMA)
+        self._migrate()
+
+    def _migrate(self) -> None:
+        """Мягкая миграция старых БД: добавить колонки диалогов, если их нет."""
+        cols = {r["name"] for r in self.query("PRAGMA table_info(requests)")}
+        if "conversation_id" not in cols:
+            self.execute("ALTER TABLE requests ADD COLUMN conversation_id TEXT")
+        if "messages" not in cols:
+            self.execute("ALTER TABLE requests ADD COLUMN messages TEXT")
 
     @property
     def conn(self) -> sqlite3.Connection:
@@ -106,11 +127,12 @@ class DB:
 
     # --------------------------------------------------------------- requests
     def add_request(self, rid: str, token_id: str, prompt: str,
-                    model: Optional[str]) -> None:
+                    model: Optional[str],
+                    conversation_id: Optional[str] = None) -> None:
         self.execute(
-            "INSERT INTO requests(id, token_id, prompt, model, status, "
-            "created_at) VALUES(?,?,?,?,?,?)",
-            (rid, token_id, prompt, model, "queued", now_iso()),
+            "INSERT INTO requests(id, token_id, conversation_id, prompt, model, "
+            "status, created_at) VALUES(?,?,?,?,?,?,?)",
+            (rid, token_id, conversation_id, prompt, model, "queued", now_iso()),
         )
 
     def get_request(self, rid: str) -> Optional[dict[str, Any]]:
@@ -138,6 +160,11 @@ class DB:
             "UPDATE requests SET status='processing', started_at=?, position=NULL "
             "WHERE id=?", (now_iso(), rid),
         )
+
+    def set_messages(self, rid: str, messages_json: str) -> None:
+        """Сохранить фактические сообщения, отправленные в LLM (для деталей)."""
+        self.execute("UPDATE requests SET messages=? WHERE id=?",
+                     (messages_json, rid))
 
     def mark_done(self, rid: str, response: str, tp: int, tc: int) -> None:
         self.execute(
@@ -189,7 +216,7 @@ class DB:
         total = self.one(
             f"SELECT COUNT(*) c FROM requests r {wsql}", tuple(params))["c"]
         rows = self.query(
-            "SELECT r.id, r.token_id, t.name AS token_name, r.model, r.status, "
+            "SELECT r.id, r.token_id, r.conversation_id, t.name AS token_name, r.model, r.status, "
             "r.position, r.attempts, r.error, r.created_at, r.started_at, "
             "r.finished_at, r.tokens_prompt, r.tokens_completion, r.tokens_total, "
             "SUBSTR(r.prompt,1,200) AS prompt_preview, "
@@ -207,6 +234,65 @@ class DB:
             "FROM requests WHERE token_id=?", (tid,),
         )
         return row or {}
+
+    # ---------------------------------------------------------- conversations
+    def create_conversation(self, cid: str, token_id: str,
+                            title: Optional[str] = None) -> None:
+        t = now_iso()
+        self.execute(
+            "INSERT INTO conversations(id, token_id, title, created_at, updated_at)"
+            " VALUES(?,?,?,?,?)", (cid, token_id, title, t, t),
+        )
+
+    def get_conversation(self, cid: str) -> Optional[dict[str, Any]]:
+        return self.one("SELECT * FROM conversations WHERE id=?", (cid,))
+
+    def touch_conversation(self, cid: str) -> None:
+        self.execute("UPDATE conversations SET updated_at=? WHERE id=?",
+                     (now_iso(), cid))
+
+    def rename_conversation(self, cid: str, title: str) -> bool:
+        cur = self.execute("UPDATE conversations SET title=? WHERE id=?",
+                           (title, cid))
+        return cur.rowcount > 0
+
+    def delete_conversation(self, cid: str) -> bool:
+        """Удалить диалог и его заявки."""
+        self.execute("DELETE FROM requests WHERE conversation_id=?", (cid,))
+        cur = self.execute("DELETE FROM conversations WHERE id=?", (cid,))
+        return cur.rowcount > 0
+
+    def list_conversations(self, token_id: str) -> list[dict[str, Any]]:
+        rows = self.query(
+            "SELECT c.id, c.title, c.created_at, c.updated_at, "
+            "(SELECT COUNT(*) FROM requests r WHERE r.conversation_id=c.id) "
+            "  AS request_count "
+            "FROM conversations c WHERE c.token_id=? "
+            "ORDER BY c.updated_at DESC", (token_id,),
+        )
+        return rows
+
+    def history_messages(self, cid: str, limit: int = 20) -> list[dict[str, str]]:
+        """Последние completed сообщения диалога в хронологическом порядке."""
+        rows = self.query(
+            "SELECT prompt, response FROM requests "
+            "WHERE conversation_id=? AND status='done' AND response IS NOT NULL "
+            "ORDER BY finished_at DESC LIMIT ?", (cid, limit),
+        )
+        msgs: list[dict[str, str]] = []
+        for r in reversed(rows):
+            msgs.append({"role": "user", "content": r["prompt"]})
+            if r["response"]:
+                msgs.append({"role": "assistant", "content": r["response"]})
+        return msgs
+
+    def conversation_requests(self, cid: str) -> list[dict[str, Any]]:
+        return self.query(
+            "SELECT id, prompt, response, status, error, attempts, created_at, "
+            "started_at, finished_at, tokens_prompt, tokens_completion, "
+            "tokens_total FROM requests WHERE conversation_id=? "
+            "ORDER BY created_at ASC", (cid,),
+        )
 
 
 def new_id() -> str:

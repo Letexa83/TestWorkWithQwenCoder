@@ -8,6 +8,7 @@
 """
 from __future__ import annotations
 
+import json
 import threading
 import time
 from typing import Callable, Optional
@@ -57,9 +58,18 @@ class QueueWorker(threading.Thread):
         attempts = int(req["attempts"]) + 1
         try:
             client = self.client_factory(settings)
-            result = client.chat(req["prompt"], model=req.get("model"))
-            self.db.mark_done(rid, result["text"],
+            history: Optional[list[dict]] = None
+            if req.get("conversation_id"):
+                history = self.db.history_messages(
+                    req["conversation_id"], settings.context_max_messages)
+                self.db.set_messages(req["id"], json.dumps(
+                    history, ensure_ascii=False))
+            result = client.chat(req["prompt"], model=req.get("model"),
+                                 messages=history or None)
+            self.db.mark_done(req["id"], result["text"],
                               result["tokens_prompt"], result["tokens_completion"])
+            if req.get("conversation_id"):
+                self.db.touch_conversation(req["conversation_id"])
         except LMStudioError as e:
             if attempts >= settings.max_attempts:
                 self.db.mark_failed(rid, attempts, str(e))

@@ -60,9 +60,11 @@ class FakeLM(BaseHTTPRequestHandler):
         if FAIL_FIRST["n"] == 1:  # имитация сбоя на первом запросе
             return self._send(500, {"error": "model overloaded"})
         prompt = data["messages"][-1]["content"]
+        ctx = " | ".join(m["content"] for m in data["messages"][:-1])
+        reply = f"Эхо: {prompt}" + (f" [контекст: {ctx}]" if ctx else "")
         self._send(200, {
             "choices": [{"message": {"role": "assistant",
-                                     "content": f"Эхо: {prompt}"}}],
+                                     "content": reply}}],
             "usage": {"prompt_tokens": 11, "completion_tokens": 7},
             "model": "test-model",
         })
@@ -235,11 +237,88 @@ class GatewayTest(unittest.TestCase):
 
         chat_client.api = fake_api  # type: ignore
         try:
-            answer = run(chat_client.ask("http://gateway-test", token,
-                                         "сколько будет 2+2?", verbose=False))
+            answer, _ = run(chat_client.ask("http://gateway-test", token,
+                                            "сколько будет 2+2?", verbose=False))
         finally:
             chat_client.api = real_api  # type: ignore
         self.assertEqual(answer, "Эхо: сколько будет 2+2?")
+
+    def test_07_conversation_context(self):
+        """Диалог под одним токеном: весь контекст уходит в LLM, как в чате."""
+        A = {"Authorization": "Bearer admin-test"}
+        _, body = self.req("POST", "/api/admin/tokens", json={"name": "Conv"},
+                           headers=A)
+        token = body["token"]
+        U = {"Authorization": f"Bearer {token}"}
+
+        # диалог может создать только владелец токена (не админ)
+        code, _ = self.req("POST", "/api/conversations", json={"title": "Т"},
+                           headers=A)
+        self.assertIn(code, (401, 403))
+
+        code, conv = self.req("POST", "/api/conversations",
+                              json={"title": "Про меня"}, headers=U)
+        self.assertEqual(code, 201, conv)
+        cid = conv["conversation_id"]
+
+        # сообщение 1
+        code, q1 = self.req("POST", "/api/query",
+                            json={"prompt": "меня зовем Вася",
+                                  "conversation_id": cid}, headers=U)
+        self.assertEqual(code, 202, q1)
+        self.assertEqual(q1["conversation_id"], cid)
+
+        def wait(rid):
+            deadline = time.time() + 30
+            while time.time() < deadline:
+                _, res = self.req("GET", f"/api/query/{rid}", headers=U)
+                if res["status"] in ("done", "failed"):
+                    return res
+                time.sleep(0.3)
+            self.fail("заявка не обработана за 30с")
+
+        r1 = wait(q1["request_id"])
+        self.assertEqual(r1["status"], "done", r1)
+        self.assertNotIn("контекст", r1["response"])  # первый ход — без истории
+
+        # сообщение 2 — сервер должен приложить историю (ход 1) к запросу
+        _, q2 = self.req("POST", "/api/query",
+                         json={"prompt": "как меня зовут?",
+                               "conversation_id": cid}, headers=U)
+        r2 = wait(q2["request_id"])
+        self.assertEqual(r2["status"], "done", r2)
+        self.assertIn("[контекст: меня зовем Вася]", r2["response"],
+                      "история диалога не передана в LLM")
+
+        # история доступна через API диалога
+        code, d = self.req("GET", f"/api/conversations/{cid}", headers=U)
+        self.assertEqual(code, 200)
+        roles = [m["role"] for m in d["messages"]]
+        self.assertEqual(roles, ["user", "assistant", "user", "assistant"])
+        self.assertEqual(d["messages"][0]["content"], "меня зовем Вася")
+
+        # список диалогов токена
+        _, lst = self.req("GET", "/api/conversations", headers=U)
+        ids = [c["id"] for c in lst["conversations"]]
+        self.assertIn(cid, ids)
+        self.assertEqual(lst["conversations"][ids.index(cid)]["request_count"], 2)
+
+        # чужой токен не видит чужой диалог
+        _, body2 = self.req("POST", "/api/admin/tokens", json={"name": "Other"},
+                            headers=A)
+        U2 = {"Authorization": f"Bearer {body2['token']}"}
+        code, _ = self.req("GET", f"/api/conversations/{cid}", headers=U2)
+        self.assertEqual(code, 404)
+        code, _ = self.req("POST", "/api/query",
+                           json={"prompt": "x", "conversation_id": cid},
+                           headers=U2)
+        self.assertEqual(code, 404, "чужой conversation_id принят")
+
+        # удаление диалога вместе с заявками
+        code, _ = self.req("DELETE", f"/api/conversations/{cid}", headers=U)
+        self.assertEqual(code, 200)
+        code, _ = self.req("GET", f"/api/query/{q2['request_id']}", headers=U)
+        self.assertEqual(code, 404, "заявки диалога не удалены")
 
 
 if __name__ == "__main__":

@@ -28,6 +28,15 @@ class TokenCreate(BaseModel):
 class QueryIn(BaseModel):
     prompt: str = Field(min_length=1)
     model: Optional[str] = None
+    conversation_id: Optional[str] = None   # продолжение диалога (контекст LLM)
+
+
+class ConversationCreate(BaseModel):
+    title: Optional[str] = Field(default=None, max_length=200)
+
+
+class ConversationPatch(BaseModel):
+    title: str = Field(min_length=1, max_length=200)
 
 
 class ProfileIn(BaseModel):
@@ -90,10 +99,12 @@ def create_app(data_dir: Optional[Path] = None,
     app.state.s = state
 
     # ------------------------------------------------------- dependencies
-    def require_user(authorization: Optional[str] = Header(None)) -> dict:
-        token = extract_bearer(authorization)
+    def require_user(authorization: Optional[str] = Header(None),
+                     x_access_token: Optional[str] = Header(None)) -> dict:
+        # заголовок X-Access-Token — эквивалент Authorization: Bearer (для CORS)
+        token = extract_bearer(authorization) or (x_access_token or "").strip()
         if not token:
-            raise HTTPException(401, "Требуется заголовок Authorization: Bearer <token>")
+            raise HTTPException(401, "Требуется заголовок Authorization: Bearer <token> или X-Access-Token")
         row = state.db.find_token_by_hash(hash_token(token))
         if not row:
             raise HTTPException(403, "Токен недействителен или отозван")
@@ -122,11 +133,71 @@ def create_app(data_dir: Optional[Path] = None,
 
     @app.post("/api/query", status_code=202)
     def submit_query(q: QueryIn, tok: dict = Depends(require_user)):
+        if q.conversation_id:
+            conv = state.db.get_conversation(q.conversation_id)
+            if not conv or conv["token_id"] != tok["id"]:
+                raise HTTPException(404, "Диалог не найден")
         rid = new_id()
-        state.db.add_request(rid, tok["id"], q.prompt, q.model)
+        state.db.add_request(rid, tok["id"], q.prompt, q.model,
+                             conversation_id=q.conversation_id)
+        if q.conversation_id:
+            state.db.touch_conversation(q.conversation_id)
         pos = len([i for i in state.db.queue_snapshot() if i != rid])
         return {"request_id": rid, "status": "queued",
-                "queue_position": max(pos, 0)}
+                "queue_position": max(pos, 0),
+                "conversation_id": q.conversation_id}
+
+    # ------------------------------------------------- conversations (диалоги)
+    @app.post("/api/conversations", status_code=201)
+    def create_conversation(body: ConversationCreate,
+                            tok: dict = Depends(require_user)):
+        cid = new_id()
+        state.db.create_conversation(cid, tok["id"], body.title)
+        return {"conversation_id": cid, "title": body.title}
+
+    @app.get("/api/conversations")
+    def list_conversations(tok: dict = Depends(require_user)):
+        return {"conversations": state.db.list_conversations(tok["id"])}
+
+    @app.get("/api/conversations/{cid}")
+    def conversation_detail(cid: str, tok: dict = Depends(require_user)):
+        conv = state.db.get_conversation(cid)
+        if not conv or conv["token_id"] != tok["id"]:
+            raise HTTPException(404, "Диалог не найден")
+        reqs = state.db.conversation_requests(cid)
+        messages: list[dict] = []
+        for r in reqs:
+            messages.append({"role": "user", "content": r["prompt"],
+                             "request_id": r["id"], "status": r["status"]})
+            if r["status"] == "done" and r["response"] is not None:
+                messages.append({"role": "assistant", "content": r["response"],
+                                 "request_id": r["id"], "status": "done",
+                                 "tokens": {"prompt": r["tokens_prompt"],
+                                            "completion": r["tokens_completion"],
+                                            "total": r["tokens_total"]}})
+            elif r["status"] == "failed":
+                messages.append({"role": "assistant", "content": None,
+                                 "request_id": r["id"], "status": "failed",
+                                 "error": r["error"]})
+        conv["messages"] = messages
+        return conv
+
+    @app.patch("/api/conversations/{cid}")
+    def rename_conversation(cid: str, body: ConversationPatch,
+                            tok: dict = Depends(require_user)):
+        conv = state.db.get_conversation(cid)
+        if not conv or conv["token_id"] != tok["id"]:
+            raise HTTPException(404, "Диалог не найден")
+        state.db.rename_conversation(cid, body.title)
+        return {"conversation_id": cid, "title": body.title}
+
+    @app.delete("/api/conversations/{cid}")
+    def delete_conversation(cid: str, tok: dict = Depends(require_user)):
+        conv = state.db.get_conversation(cid)
+        if not conv or conv["token_id"] != tok["id"]:
+            raise HTTPException(404, "Диалог не найден")
+        state.db.delete_conversation(cid)
+        return {"deleted": cid}
 
     @app.get("/api/query/{rid}/position")
     def query_position(rid: str, tok: dict = Depends(require_user)):
@@ -145,6 +216,7 @@ def create_app(data_dir: Optional[Path] = None,
         out = {
             "request_id": rid,
             "status": req["status"],
+            "conversation_id": req.get("conversation_id"),
             "created_at": req["created_at"],
             "finished_at": req["finished_at"],
             "attempts": req["attempts"],
@@ -276,6 +348,13 @@ def create_app(data_dir: Optional[Path] = None,
         t = state.db.one("SELECT id, name FROM tokens WHERE id=?",
                          (req["token_id"],))
         req["token_name"] = t["name"] if t else None
+        if req.get("messages"):
+            try:
+                import json as _json
+                req["llm_messages"] = _json.loads(req["messages"])
+            except Exception:
+                req["llm_messages"] = None
+        req.pop("messages", None)
         return req
 
     # ----------------------------------------------------------- интерфейс

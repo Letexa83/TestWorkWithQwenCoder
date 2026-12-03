@@ -5,10 +5,21 @@
 <title>Тестовый чат — AI Gateway</title>
 <style>
 :root{--bg:#0f1420;--card:#171e2e;--acc:#4f8cff;--txt:#dbe2f0;--mut:#8b95ab;--ok:#3ecf8e;--err:#ff6b6b}
-*{box-sizing:border-box}body{margin:0;font:14px/1.5 "Segoe UI",Arial,sans-serif;background:var(--bg);color:var(--txt);display:flex;flex-direction:column;height:100vh}
-header{padding:12px 20px;background:var(--card);border-bottom:1px solid #232c42;display:flex;gap:10px;align-items:center;flex-wrap:wrap}
+*{box-sizing:border-box}body{margin:0;font:14px/1.5 "Segoe UI",Arial,sans-serif;background:var(--bg);color:var(--txt);display:flex;height:100vh}
+#side{width:250px;min-width:250px;background:var(--card);border-right:1px solid #232c42;display:flex;flex-direction:column}
+#side header{padding:12px 14px;border-bottom:1px solid #232c42;font-weight:600}
+#newBtn{margin:10px 14px;padding:8px;background:var(--acc);border:none;border-radius:6px;color:#fff;font-weight:600;cursor:pointer}
+#convList{flex:1;overflow-y:auto;padding:0 8px 12px}
+.conv{padding:8px 10px;border-radius:8px;cursor:pointer;display:flex;align-items:center;gap:8px;margin-top:4px;border:1px solid transparent}
+.conv:hover{background:#1d2740}.conv.active{background:#22304f;border-color:#31456e}
+.conv .t{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:13px}
+.conv .n{font-size:11px;color:var(--mut)}
+.conv .del{visibility:hidden;color:var(--err);cursor:pointer;font-weight:700}
+.conv:hover .del{visibility:visible}
+#main{flex:1;display:flex;flex-direction:column;height:100vh}
+header.top{padding:12px 20px;background:var(--card);border-bottom:1px solid #232c42;display:flex;gap:10px;align-items:center;flex-wrap:wrap}
 h1{font-size:16px;margin:0 12px 0 0}
-input,button{padding:8px 10px;border-radius:6px;border:1px solid #2b3650;background:#0d1220;color:var(--txt)}
+input,button,textarea{padding:8px 10px;border-radius:6px;border:1px solid #2b3650;background:#0d1220;color:var(--txt)}
 button{background:var(--acc);border:none;color:#fff;font-weight:600;cursor:pointer}
 #chat{flex:1;overflow-y:auto;padding:18px 22px;display:flex;flex-direction:column;gap:12px}
 .msg{max-width:75%;padding:10px 14px;border-radius:12px;white-space:pre-wrap}
@@ -21,52 +32,130 @@ button{background:var(--acc);border:none;color:#fff;font-weight:600;cursor:point
 </style>
 </head>
 <body>
-<header>
+<div id="side">
+  <header>Диалоги</header>
+  <button id="newBtn" onclick="newConv()">+ Новый диалог</button>
+  <div id="convList"></div>
+</div>
+<div id="main">
+<header class="top">
   <h1>💬 Тестовый чат</h1>
-  <input id="base" placeholder="URL сервиса" value="" style="width:260px">
-  <input id="token" type="password" placeholder="API-токен (aigw-...)" style="flex:1;min-width:220px">
+  <input id="base" placeholder="URL сервиса" style="width:240px">
+  <input id="token" type="password" placeholder="API-токен (aigw-...)" style="flex:1;min-width:200px">
   <span id="conn"></span>
 </header>
-<div id="chat"><div class="status">Введите адрес сервиса и токен (выдаётся в админ-панели), напишите вопрос и нажмите «Отправить».</div></div>
+<div id="chat"><div class="status">Введите адрес сервиса и токен (выдаётся в админ-панели). Все сообщения в рамках одного диалога отправляются в LLM с полным контекстом — как в настоящем чате.</div></div>
 <div id="bar">
-  <textarea id="prompt" rows="2" placeholder="Введите текст промта..." style="flex:1;resize:vertical"></textarea>
+  <textarea id="prompt" rows="2" placeholder="Введите текст промта... (Enter — отправить)" style="flex:1;resize:vertical"></textarea>
   <button id="sendBtn" onclick="send()">Отправить</button>
+</div>
 </div>
 <script>
 const $=id=>document.getElementById(id);
+let convId=null, busy=false;
 $("base").value=location.origin.startsWith("http")?location.origin:"http://127.0.0.1:8000";
+$("base").value=localStorage.getItem("aigw_base")||$("base").value;
+$("token").value=localStorage.getItem("aigw_token")||"";
 function H(){return {"Authorization":"Bearer "+$("token").value.trim(),"Content-Type":"application/json"};}
 function add(cls,html){const d=document.createElement("div");d.className="msg "+cls;d.innerHTML=html;$("chat").appendChild(d);$("chat").scrollTop=1e9;return d;}
 function status(t){let s=$("chat").querySelector(".status:last-child");if(!s){s=document.createElement("div");s.className="status";}s.textContent=t;$("chat").appendChild(s);$("chat").scrollTop=1e9;return s;}
 async function api(path,opt={}){opt.headers=H();const r=await fetch($("base").value+path,opt);
   const d=await r.json().catch(()=>({}));if(!r.ok)throw new Error(d.detail||("HTTP "+r.status));return d;}
+const sleep=ms=>new Promise(r=>setTimeout(r,ms));
+function escapeHtml(s){return (s||"").replace(/[&<>"]/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));}
+
+// ------------------------------------------------------------ диалоги
+async function loadConvs(){
+  if(!$("token").value.trim())return;
+  try{const d=await api("/api/conversations");renderConvs(d.conversations);}
+  catch(e){/* токен может быть недействителен */}
+}
+function renderConvs(list){
+  const box=$("convList");box.innerHTML="";
+  for(const c of list){
+    const el=document.createElement("div");
+    el.className="conv"+(c.id===convId?" active":"");
+    el.innerHTML=`<span class="t">${escapeHtml(c.title||"Без названия")}</span><span class="n">${c.request_count||0}</span><span class="del" title="Удалить">×</span>`;
+    el.querySelector(".t").onclick=()=>openConv(c.id,c.title);
+    el.onclick=e=>{if(!e.target.classList.contains("del"))openConv(c.id,c.title);};
+    el.querySelector(".del").onclick=async e=>{e.stopPropagation();
+      if(!confirm("Удалить диалог и все его заявки?"))return;
+      await api("/api/conversations/"+c.id,{method:"DELETE"});
+      if(c.id===convId){convId=null;$("chat").innerHTML="";}
+      loadConvs();};
+    box.appendChild(el);
+  }
+}
+async function newConv(){
+  if(!needToken())return;
+  const d=await api("/api/conversations",{method:"POST",body:JSON.stringify({title:null})});
+  convId=d.conversation_id;$("chat").innerHTML="";
+  status("Новый диалог создан. Контекст сохраняется на стороне сервиса.");
+  loadConvs();saveSession();
+}
+async function openConv(cid,title){
+  convId=cid;$("chat").innerHTML="";saveSession();loadConvs();
+  try{
+    const d=await api("/api/conversations/"+cid);
+    if(!d.messages.length){status("Диалог пуст — напишите первое сообщение.");return;}
+    for(const m of d.messages){
+      if(m.role==="user")add("user",escapeHtml(m.content));
+      else if(m.status==="done")add("bot",escapeHtml(m.content)+tokensMeta(m.tokens));
+      else if(m.status==="failed")add("bot",`<span class='err'>Ошибка:</span> ${escapeHtml(m.error||"")}`);
+      else add("bot",`<span class='meta'>[${m.status}]</span>`);
+    }
+  }catch(e){status("Ошибка загрузки диалога: "+e.message);}
+}
+function tokensMeta(t){return t?`<div class='meta'>tokens: prompt ${t.prompt} + completion ${t.completion} = ${t.total}</div>`:"";}
+function saveSession(){try{localStorage.setItem("aigw_base",$("base").value);localStorage.setItem("aigw_token",$("token").value);localStorage.setItem("aigw_conv",convId||"");}catch{}}
+function needToken(){if(!$("token").value.trim()){alert("Укажите API-токен");return false;}return true;}
+
+// ------------------------------------------------------------ отправка
+async function ensureConv(){
+  if(convId)return;
+  if(!needToken())return;
+  const first=$("prompt").value.trim().slice(0,60);
+  const d=await api("/api/conversations",{method:"POST",body:JSON.stringify({title:first||"Чат"})});
+  convId=d.conversation_id;saveSession();
+}
 
 async function send(){
+  if(busy)return;
   const text=$("prompt").value.trim();if(!text)return;
-  if(!$("token").value.trim()){alert("Укажите API-токен");return;}
-  add("user",escapeHtml(text));$("prompt").value="";$("sendBtn").disabled=true;
+  if(!needToken())return;
+  try{await ensureConv();if(!convId)return;}catch(e){add("bot","<span class='err'>"+escapeHtml(e.message)+"</span>");return;}
+  add("user",escapeHtml(text));$("prompt").value="";busy=true;$("sendBtn").disabled=true;
   try{
-    // 1. отправить запрос -> получить ИД
-    const q=await api("/api/query",{method:"POST",body:JSON.stringify({prompt:text})});
+    // 1. отправить запрос (с conversation_id -> сервер приложит весь контекст) -> получить ИД
+    const q=await api("/api/query",{method:"POST",body:JSON.stringify({prompt:text,conversation_id:convId})});
     const st=status(`ИД запроса: ${q.request_id} · позиция в очереди: ${q.queue_position}`);
     // 2. опрашивать очередь/результат
     while(true){
       await sleep(700);
       const res=await api("/api/query/"+q.request_id);
       if(res.status==="queued"){st.textContent=`Ожидание... позиция в очереди: ${res.queue_position}`;}
-      else if(res.status==="processing"){st.textContent="🤖 Обрабатывается моделью...";}
+      else if(res.status==="processing"){st.textContent="🤖 Обрабатывается моделью (с учётом контекста диалога)...";}
       else if(res.status==="done"){st.remove();
-        add("bot",escapeHtml(res.response)+`<div class='meta'>tokens: prompt ${res.tokens.prompt} + completion ${res.tokens.completion} = ${res.tokens.total}</div>`);break;}
+        add("bot",escapeHtml(res.response)+tokensMeta(res.tokens));break;}
       else if(res.status==="failed"){st.remove();add("bot",`<span class='err'>Ошибка после ${res.attempts} попыток:</span> ${escapeHtml(res.error||"")}`);break;}
     }
+    loadConvs();
   }catch(e){status("");add("bot","<span class='err'>"+escapeHtml(e.message)+"</span>");}
-  $("sendBtn").disabled=false;$("prompt").focus();
+  busy=false;$("sendBtn").disabled=false;$("prompt").focus();
 }
-const sleep=ms=>new Promise(r=>setTimeout(r,ms));
-function escapeHtml(s){return (s||"").replace(/[&<>"]/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));}
+
 $("prompt").addEventListener("keydown",e=>{if(e.key==="Enter"&&!e.shiftKey){e.preventDefault();send();}});
-(async()=>{try{const h=await fetch($("base").value+"/api/health");const d=await h.json();
-  $("conn").innerHTML="<span class='ok'>● сервис онлайн</span>";}catch{$("conn").innerHTML="<span class='err'>● сервис недоступен</span>";}})();
+$("token").addEventListener("change",()=>{saveSession();loadConvs();});
+(async()=>{
+  try{const h=await fetch($("base").value+"/api/health");const d=await h.json();
+    $("conn").innerHTML="<span class='ok'>● сервис онлайн</span>";}
+  catch{$("conn").innerHTML="<span class='err'>● сервис недоступен</span>";}
+  if($("token").value.trim()){
+    await loadConvs();
+    const saved=localStorage.getItem("aigw_conv");
+    if(saved)openConv(saved);
+  }
+})();
 </script>
 </body>
 </html>
