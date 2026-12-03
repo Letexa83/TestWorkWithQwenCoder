@@ -306,19 +306,35 @@ def create_app(data_dir: Optional[Path] = None,
         _save_settings(merged)
         return {"saved": True, "active_profile": merged.active_profile}
 
+    def _sync_active_flags(s: Settings) -> None:
+        """Флаг active=True должен быть ровно у активного профиля."""
+        for p in s.profiles:
+            p.active = (p.name == s.active_profile)
+
     @app.post("/api/admin/profiles", status_code=201)
     def upsert_profile(body: ProfileIn, _: dict = Depends(require_admin)):
         s = state.settings
-        prof = LMProfile(**body.model_dump())
+        data = body.model_dump()
+        new_name = data["name"]
+        prof = LMProfile(**data)
         found = False
         for i, p in enumerate(s.profiles):
-            if p.name == prof.name:
+            if p.name == new_name:
+                # при редактировании НЕ сбрасываем сохранённый ключ,
+                # если поле api_key пришло пустым (UI отдаёт только ***)
+                if not prof.api_key and p.api_key:
+                    prof.api_key = p.api_key
+                prof.active = p.active
                 s.profiles[i] = prof
                 found = True
         if not found:
             s.profiles.append(prof)
+        # переименование активного профиля — держим активным новый профиль
+        if s.active_profile not in [p.name for p in s.profiles]:
+            s.active_profile = new_name
+        _sync_active_flags(s)
         _save_settings(s)
-        return {"saved": prof.name}
+        return {"saved": new_name, "active_profile": s.active_profile}
 
     @app.post("/api/admin/profiles/{name}/activate")
     def activate_profile(name: str, _: dict = Depends(require_admin)):
@@ -328,6 +344,7 @@ def create_app(data_dir: Optional[Path] = None,
         except KeyError:
             raise HTTPException(404, f"Профиль '{name}' не найден")
         s.active_profile = name
+        _sync_active_flags(s)
         _save_settings(s)
         return {"active_profile": name}
 

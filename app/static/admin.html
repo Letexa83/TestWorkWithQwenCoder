@@ -50,11 +50,11 @@ td.mono,code{font-family:Consolas,Menlo,monospace}
   </section>
 
   <section class="card"><h2>Подключение к LM Studio</h2>
-    <label>Профиль</label><select id="profSel" onchange="loadProfile()"></select>
+    <label>Профиль</label><select id="profSel" onchange="fillSelects()"></select>
     <div class="grid2">
       <div><label>Имя профиля</label><input id="p_name"></div>
       <div><label>Base URL</label><input id="p_url" placeholder="http://192.168.1.10:1234/v1"></div>
-      <div><label>API-ключ LM Studio</label><input id="p_key" type="password" placeholder="пусто = без ключа"></div>
+      <div><label>API-ключ LM Studio</label><input id="p_key" type="password" placeholder="пусто = оставить прежний"></div>
       <div><label>Модель (пусто = текущая)</label><input id="p_model"></div>
       <div><label>Temperature</label><input id="p_temp" type="number" step="0.1" value="0.7"></div>
       <div><label>Max tokens</label><input id="p_maxtok" type="number" value="1024"></div>
@@ -62,6 +62,7 @@ td.mono,code{font-family:Consolas,Menlo,monospace}
       <div><label>Попыток при ошибке</label><input id="maxAttempts" type="number" value="3"></div>
     </div>
     <button onclick="saveProfile()">Сохранить профиль</button>
+    <button class="secondary" onclick="activateProfile()">Сделать активным</button>
     <button class="secondary" onclick="testConn()">Проверить соединение</button>
     <div class="msg" id="setMsg"></div>
   </section>
@@ -145,28 +146,52 @@ const $=id=>document.getElementById(id);
 function hdr(){return {"Authorization":"Bearer "+ADMIN,"Content-Type":"application/json"};}
 async function api(path,opt={}){opt.headers=hdr();const r=await fetch(path,opt);
   const d=await r.json().catch(()=>({}));if(!r.ok)throw new Error(d.detail||r.status);return d;}
-function login(){ADMIN=$("adminToken").value.trim();loadSettings().then(()=>{loadTokens();loadStats();fillTokenFilter();fillArchiveTokenFilter();loadRequests();loadUsers();loadArchive();}).catch(e=>alert("Ошибка входа: "+e.message));}
+function login(){ADMIN=$("adminToken").value.trim();loadSettings(false).then(()=>{loadTokens();loadStats();fillTokenFilter();fillArchiveTokenFilter();loadRequests();loadUsers();loadArchive();}).catch(e=>alert("Ошибка входа: "+e.message));}
 function say(el,msg,ok=true){$(el).textContent=msg;$(el).className="msg "+(ok?"ok":"err");}
 
-async function loadSettings(){
+async function loadSettings(keepSelection=true){
   const s=await api("/api/admin/settings");
   $("maxAttempts").value=s.max_attempts;
-  const sel=$("profSel");sel.innerHTML="";
-  s.profiles.forEach(p=>{const o=document.createElement("option");o.value=p.name;o.textContent=p.name+(p.name===s.active_profile?" ✓":"");sel.appendChild(o);});
-  window._settings=s;loadProfile();
+  const sel=$("profSel");const prev=sel.options.length?sel.value:"";
+  sel.innerHTML="";
+  s.profiles.forEach(p=>{const o=document.createElement("option");o.value=p.name;o.textContent=p.name+(p.name===s.active_profile?" ✓ (активный)":"");sel.appendChild(o);});
+  // приоритет: выбор пользователя -> ранее показанный профиль -> активный профиль (а не первый в списке)
+  let want=prev;
+  if(!keepSelection||!s.profiles.some(p=>p.name===want))want=window._shownProfile;
+  if(!s.profiles.some(p=>p.name===want))want=s.active_profile;
+  if(!s.profiles.some(p=>p.name===want)&&s.profiles.length)want=s.profiles[0].name;
+  sel.value=want;window._shownProfile=want;
+  window._settings=s;fillSelects();
 }
-function loadProfile(){
-  const p=window._settings.profiles.find(x=>x.name===$("profSel").value)||{};
-  $("p_name").value=p.name||"";$("p_url").value=p.base_url||"";$("p_key").value="";
+function fillSelects(){
+  const s=window._settings;if(!s)return;
+  const p=s.profiles.find(x=>x.name===$("profSel").value)||{};
+  window._shownProfile=$("profSel").value;
+  $("p_name").value=p.name||"";$("p_key").value="";
+  $("p_url").value=p.base_url||"";
   $("p_model").value=p.model||"";$("p_temp").value=p.temperature??0.7;
   $("p_maxtok").value=p.max_tokens??1024;$("p_timeout").value=p.timeout??300;
 }
 async function saveProfile(){
-  const prof={name:$("p_name").value,base_url:$("p_url").value,api_key:$("p_key").value,
+  const name=$("p_name").value.trim();
+  if(!name){say("setMsg","Укажите имя профиля.",false);return;}
+  const prof={name,base_url:$("p_url").value,api_key:$("p_key").value,
     model:$("p_model").value,temperature:+$("p_temp").value,max_tokens:+$("p_maxtok").value,timeout:+$("p_timeout").value};
+  // 1) сохраняем профиль (пустой api_key на сервере = оставить прежний ключ)
   await api("/api/admin/profiles",{method:"POST",body:JSON.stringify(prof)});
-  await api("/api/admin/settings",{method:"PUT",body:JSON.stringify({active_profile:prof.name,max_attempts:+$("maxAttempts").value})});
-  say("setMsg","Профиль '"+prof.name+"' сохранён и активирован.");loadSettings();
+  // 2) делаем его активным (одна запись настроек)
+  await api("/api/admin/profiles/"+encodeURIComponent(name)+"/activate",{method:"POST"});
+  // 3) перечитываем с сервера и проверяем результат
+  await loadSettings(true);
+  const ok=window._settings.active_profile===name;
+  say("setMsg",ok?("Профиль '"+name+"' сохранён и активирован.")
+      :("ВНИМАНИЕ: профиль сохранён, но активен '"+window._settings.active_profile+"'"),ok);
+}
+async function activateProfile(){
+  const name=$("profSel").value;if(!name)return;
+  await api("/api/admin/profiles/"+encodeURIComponent(name)+"/activate",{method:"POST"});
+  await loadSettings(true);
+  say("setMsg","Активен профиль: "+name);
 }
 async function testConn(){
   const r=await api("/api/admin/test-connection",{method:"POST"});
