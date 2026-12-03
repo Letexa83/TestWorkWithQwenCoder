@@ -68,6 +68,10 @@ CREATE TABLE IF NOT EXISTS archived_requests (
 
 CREATE INDEX IF NOT EXISTS ix_requests_status ON requests(status);
 CREATE INDEX IF NOT EXISTS ix_requests_created ON requests(created_at);
+"""
+# Индексы, зависящие от колонок, которые могут отсутствовать в старых БД
+# (добавляются после _migrate, иначе executescript падает на CREATE INDEX).
+POST_MIGRATION_INDEXES = """
 CREATE INDEX IF NOT EXISTS ix_requests_conv ON requests(conversation_id);
 CREATE INDEX IF NOT EXISTS ix_conversations_token ON conversations(token_id);
 CREATE INDEX IF NOT EXISTS ix_arch_token ON archived_requests(token_id);
@@ -88,6 +92,9 @@ class DB:
         self._inited = False
         self.executescript(SCHEMA)
         self._migrate()
+        # индексы по «миграционным» колонкам — только после _migrate
+        self.conn.executescript(POST_MIGRATION_INDEXES)
+        self.conn.commit()
 
     def _migrate(self) -> None:
         """Мягкая миграция старых БД: добавить колонки диалогов, если их нет."""
