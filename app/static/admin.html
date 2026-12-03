@@ -48,9 +48,26 @@ td.mono,code{font-family:Consolas,Menlo,monospace}
 <main>
   <section class="card"><h2>Токены доступа</h2>
     <label>Название клиента/пользователя</label><input id="tokName" placeholder="напр. ChatBot-Иванов">
+    <label>Почтовый ящик</label><input id="tokEmail" placeholder="email@example.com" type="email">
+    <label>Примечание</label><input id="tokNote" placeholder="заметка о пользователе">
     <button onclick="createToken()">Выдать токен</button>
     <div id="newToken"></div>
-    <table style="margin-top:14px"><thead><tr><th>Имя</th><th>Создан</th><th>Запросов / токенов</th><th></th></tr></thead><tbody id="tokRows"></tbody></table>
+    <!-- Фильтры списка токенов -->
+    <div style="display:flex;gap:8px;margin-top:12px;align-items:center;flex-wrap:wrap">
+      <input id="tokSearch" placeholder="🔍 Поиск по имени..." style="flex:1;min-width:150px" oninput="loadTokens()">
+      <select id="tokShowFilter" onchange="loadTokens()" style="width:auto;min-width:120px">
+        <option value="all">Все токены</option>
+        <option value="active" selected>Только активные</option>
+        <option value="revoked">Только отозванные</option>
+      </select>
+    </div>
+    <!-- Прокручиваемая таблица -->
+    <div style="max-height:320px;overflow-y:auto;margin-top:10px;border:1px solid #2b3650;border-radius:6px">
+      <table style="width:100%;border-collapse:collapse;font-size:13px">
+        <thead><tr style="position:sticky;top:0;background:#171e2e;z-index:1"><th>Учетная запись</th><th>Email</th><th>Примечание</th><th>Создан</th><th>Запросов / токенов</th><th style="width:80px"></th></tr></thead>
+        <tbody id="tokRows"></tbody>
+      </table>
+    </div>
     <div class="msg" id="tokMsg"></div>
   </section>
 
@@ -221,15 +238,38 @@ async function testConn(){
 }
 async function createToken(){
   const name=$("tokName").value.trim();if(!name)return;
-  const t=await api("/api/admin/tokens",{method:"POST",body:JSON.stringify({name})});
+  const email=$("tokEmail")?$("tokEmail").value:"";
+  const note=$("tokNote")?$("tokNote").value:"";
+  const t=await api("/api/admin/tokens",{method:"POST",body:JSON.stringify({name,email:email||"",note:note||""})});
   $("newToken").innerHTML="<label>Новый токен (сохраните, показывается один раз):</label><code>"+t.token+"</code>";
-  $("tokName").value="";loadTokens();
+  $("tokName").value="";$("tokEmail")?$("tokEmail").value="":"";$("tokNote")?$("tokNote").value="":"";loadTokens();
 }
 async function loadTokens(){
   const d=await api("/api/admin/tokens");
-  $("tokRows").innerHTML=d.tokens.map(t=>`<tr><td>${t.name}${t.revoked?" <span class='badge'>отозван</span>":""}</td><td>${t.created_at}</td><td>${t.usage.n} / ${t.usage.t}</td><td><button class='secondary' onclick="revoke('${t.id}')">Отозвать</button></td></tr>`).join("");
+  const search=( $("tokSearch")?.value||"" ).toLowerCase().trim();
+  const show=$("tokShowFilter")?.value||"all";
+  let filtered=d.tokens;
+  if(search) filtered=filtered.filter(t=>(t.name||"").toLowerCase().includes(search));
+  if(show==="active") filtered=filtered.filter(t=>!t.revoked);
+  if(show==="revoked") filtered=filtered.filter(t=>t.revoked);
+  
+  $("tokRows").innerHTML=filtered.length?filtered.map(t=>`<tr onclick="openToken('${t.id}')" style="cursor:pointer">
+   <td style="padding:6px 8px">${esc(t.name)}</td>
+   <td style="padding:6px 8px;min-width:140px">${t.email?esc(t.email):"<span style='color:var(--mut)'>—</span>"}</td>
+   <td style="padding:6px 8px;min-width:120px">${t.note?esc(t.note):"<span style='color:var(--mut)'>—</span>"}</td>
+   <td style="padding:6px 8px;white-space:nowrap">${(t.created_at||"").replace("T"," ").slice(5,19)}</td>
+   <td style="padding:6px 8px">${t.usage.n} / ${t.usage.t}</td>
+   <td style="padding:6px 8px;text-align:center">
+     ${t.revoked?"<span style='font-size:11px;color:var(--mut)'>—</span>":`<button class='secondary' onclick="event.stopPropagation();revoke('${t.id}')" style="padding:3px 8px;font-size:11px;margin:0;width:auto">✕</button>`}
+   </td>
+ </tr>`).join(""):`<tr><td colspan="6" style="text-align:center;color:var(--mut);padding:20px">${search||show!=="all"?"Нет совпадений":"Список пуст"}</td></tr>`;
 }
-async function revoke(id){await api("/api/admin/tokens/"+id,{method:"DELETE"});loadTokens();fillTokenFilter();}
+
+async function revoke(id){
+  if(!confirm("Отозвать токен? Доступ будет мгновенно отозван."))return;
+  await api("/api/admin/tokens/"+id,{method:"DELETE"});
+  loadTokens();fillTokenFilter();
+}
 async function loadStats(){
   const s=await api("/api/admin/stats");
   let aq="";
@@ -445,7 +485,7 @@ async function loadUsers(){
   try{
     const d=await api("/api/admin/users");
     $("userRows").innerHTML=d.users.length?d.users.map(u=>`
-      <tr class="row" onclick="openUser('${u.token_id}')">
+      <tr class="row" onclick="openToken('${u.token_id}')" style="cursor:pointer">
         <td>${esc(u.name)}</td>
         <td>${u.revoked?"<span class='badge b-failed'>отозван</span>":"<span class='badge b-done'>активен</span>"}</td>
         <td>${u.requests}</td><td>${u.by_status.done||0}</td>
@@ -458,6 +498,42 @@ async function loadUsers(){
     say("userMsg","",true);
   }catch(e){say("userMsg","Ошибка загрузки аналитики: "+e.message,false);}
 }
+async function openToken(tid){
+  try{
+    const t=await api("/api/admin/tokens/"+tid);
+    if(!t) return;
+    const usage=t.usage||{};
+    const days=(t.by_day||[]).slice(0,30).map(d=>
+      `<tr><td>${d.date}</td><td>${d.requests}</td><td>${d.tokens_prompt}</td><td>${d.tokens_completion}</td><td><b>${d.tokens_total}</b></td></tr>`).join("");
+    $("mTitle").textContent="Токен: "+t.name;
+    $("mBody").innerHTML=`
+      <table>
+        <tr><td>ID токена</td><td class="mono">${t.id}</td></tr>
+        <tr><td>Имя</td><td>${esc(t.name)}</td></tr>
+        <tr><td>Email</td><td><input id="editTokenEmail" value="${esc(t.email||"")}" style="width:100%;max-width:300px"></td></tr>
+        <tr><td>Примечание</td><td><input id="editTokenNote" value="${esc(t.note||"")}" style="width:100%;max-width:400px"></td></tr>
+        <tr><td>Создан</td><td>${esc(t.created_at)}</td></tr>
+        <tr><td>Статус</td><td>${t.revoked?"<span class='badge b-failed'>отозван</span>":"<span class='badge b-done'>активен</span>"}</td></tr>
+        <tr><td>Запросов (всего)</td><td>${usage.n||0}</td></tr>
+        <tr><td>Токены LLM</td><td>prompt: ${usage.prompt||0} · completion: ${usage.completion||0} · всего: <b>${usage.t||0}</b></td></tr>
+        <tr><td>В архиве</td><td>${t.archived_total||0} заявок</td></tr>
+      </table>
+      ${days?`<label style="margin-top:12px">По дням</label><table><tr><th>Дата</th><th>Запр.</th><th>prompt</th><th>completion</th><th>всего</th></tr>${days}</table>`:""}
+      <button class="secondary" onclick="saveTokenEdit('${t.id}')" style="margin-top:12px">💾 Сохранить изменения</button>
+      <button class="danger secondary" onclick="revoke('${t.id}');closeModal();" style="margin-top:12px;margin-left:8px">✕ Отозвать токен</button>`;
+    $("modal").style.display="flex";
+  }catch(e){alert("Не удалось открыть токен: "+e.message);}
+}
+
+async function saveTokenEdit(tid){
+  const email=$("editTokenEmail")?$("editTokenEmail").value:"";
+  const note=$("editTokenNote")?$("editTokenNote").value:"";
+  try{
+    await api("/api/admin/tokens/"+tid,{method:"PUT",body:JSON.stringify({email,email:email||"",note:note||""})});
+    alert("✔ Сохранено");loadTokens();openUser(tid);
+  }catch(e){alert("Ошибка сохранения: "+e.message);}
+}
+
 async function openUser(tid){
   try{
     const u=await api("/api/admin/users/"+tid);
@@ -467,11 +543,19 @@ async function openUser(tid){
     const errs=(s.errors||[]).map(e=>
       `<tr><td class="mono"><a href="#" onclick="event.preventDefault();openReq('${e.id}')">${e.id.slice(0,8)}…</a></td><td>${(e.created_at||"").replace("T"," ").slice(5,16)}</td><td>${e.attempts}</td><td style="color:var(--err)">${esc((e.error||"").slice(0,120))}</td></tr>`).join("");
     const models=(s.by_model||[]).map(m=>`<tr><td>${esc(m.m)}</td><td>${m.n}</td><td>${m.t}</td></tr>`).join("");
+    
+    // Если есть archived_items, формируем таблицу архива
+    const archItems=(u.archived_items||[]).slice(0,20).map(a=>
+      `<tr class="row" onclick="openReq('${a.id}')"><td class="mono">${a.id.slice(0,8)}…</td><td>${esc((a.prompt_preview||"").slice(0,60))}</td><td><span class="badge b-${a.status}">${ST_RU[a.status]||a.status}</span></td></tr>`).join("");
+    
     $("mTitle").textContent="Пользователь: "+u.name;
     $("mBody").innerHTML=`
       <table>
-        <tr><td>Токен (ID)</td><td class="mono">${u.id}</td></tr>
-        <tr><td>Состояние</td><td>${u.revoked?"отозван":"активен"}, выдан ${esc(u.created_at)}</td></tr>
+        <tr><td>ID токена</td><td class="mono">${u.id}</td></tr>
+        <tr><td>Имя</td><td>${esc(u.name)}</td></tr>
+        <tr><td>Email</td><td>${u.email?esc(u.email):"<span style='color:var(--mut)'>—</span>"}</td></tr>
+        <tr><td>Примечание</td><td>${u.note?esc(u.note):"<span style='color:var(--mut)'>—</span>"}</td></tr>
+        <tr><td>Состояние</td><td>${u.revoked?"<span class='badge b-failed'>отозван</span>":"<span class='badge b-done'>активен</span>"}, выдан ${esc(u.created_at)}</td></tr>
         <tr><td>Всего запросов (включая архив)</td><td><b>${s.requests||0}</b> · диалогов: ${s.conversations||0}</td></tr>
         <tr><td>Статусы</td><td>${Object.entries(s.by_status||{}).map(([k,v])=>`<span class="badge b-${k}">${ST_RU[k]||k}: ${v}</span>`).join(" ")||"—"}</td></tr>
         <tr><td>Токены LLM</td><td>prompt: ${s.tokens_prompt||0} · completion: ${s.tokens_completion||0} · всего: <b>${s.tokens_total||0}</b></td></tr>
@@ -480,6 +564,7 @@ async function openUser(tid){
       </table>
       ${models?`<label style="margin-top:12px">Запросы по моделям</label><table><tr><th>Модель</th><th>Запросов</th><th>Токенов</th></tr>${models}</table>`:""}
       ${days?`<label style="margin-top:12px">По дням</label><table><tr><th>Дата</th><th>Запр.</th><th>Ошибок</th><th>prompt</th><th>completion</th><th>всего</th></tr>${days}</table>`:""}
+      ${archItems?`<label style="margin-top:12px">Последние записи из архива (клик — открыть запрос)</label><table><tr><th>ID</th><th>Промпт</th><th>Статус</th></tr>${archItems}</table>`:""}
       ${errs?`<label style="margin-top:12px;color:var(--err)">Ошибки и проблемные заявки (последние 50)</label><table><tr><th>ID</th><th>Дата</th><th>Поп.</th><th>Ошибка</th></tr>${errs}</table>`:"<p style='color:var(--ok)'>Ошибок нет ✔</p>"}`;
     $("modal").style.display="flex";
   }catch(e){alert("Не удалось открыть пользователя: "+e.message);}

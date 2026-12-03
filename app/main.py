@@ -26,6 +26,8 @@ STATIC_DIR = BASE_DIR / "static"
 # ------------------------------------------------------------------ models
 class TokenCreate(BaseModel):
     name: str = Field(min_length=1, max_length=120)
+    email: str = Field(default="", max_length=320)
+    note: str = Field(default="", max_length=500)
 
 
 class QueryIn(BaseModel):
@@ -238,7 +240,7 @@ def create_app(data_dir: Optional[Path] = None,
         # НЕ вызываем return_processing_to_queue(): активные заявки
         # сохраняют статус 'processing' и продолжают обработку normally.
         # Пауза только предотвращает захват НОВЫХ заявок из очереди.
-        state.db.refresh_positions()
+        state.db.refresh_positions(paused=True)  # на паузе: все queued -> position=NULL
         return _gateway_state()
 
     @app.post("/api/admin/resume")
@@ -288,6 +290,7 @@ def create_app(data_dir: Optional[Path] = None,
         state.paused_at = None
         if state.worker:
             state.worker.resume_drain()   # сразу подхватить очередь
+        state.db.refresh_positions(paused=False)  # снимаем паузу: пересчитать позиции queued
         return _gateway_state()
 
     @app.post("/api/query", status_code=202)
@@ -464,9 +467,11 @@ def create_app(data_dir: Optional[Path] = None,
     def create_token(body: TokenCreate, _: dict = Depends(require_admin)):
         token = generate_token()
         tid = new_id()
-        state.db.add_token(tid, body.name, hash_token(token))
+        state.db.add_token(tid, body.name, hash_token(token),
+                          email=body.email, note=body.note)
         # сам токен возвращается ОДИН раз; в БД — только hash
-        return {"token_id": tid, "name": body.name, "token": token}
+        return {"token_id": tid, "name": body.name, "email": body.email,
+                "note": body.note, "token": token}
 
     @app.get("/api/admin/tokens")
     def list_tokens(_: dict = Depends(require_admin)):
@@ -476,11 +481,28 @@ def create_app(data_dir: Optional[Path] = None,
             r["usage"] = state.db.usage_by_token(r["id"])
         return {"tokens": rows}
 
+    @app.put("/api/admin/tokens/{tid}")
+    def update_token(tid: str, body: dict, _: dict = Depends(require_admin)):
+        """Обновить email и/или заметку токена."""
+        if not state.db.update_token(tid,
+                                     email=body.get("email"),
+                                     note=body.get("note")):
+            raise HTTPException(404, "Токен не найден")
+        return {"updated": tid}
+
     @app.delete("/api/admin/tokens/{tid}")
     def revoke_token(tid: str, _: dict = Depends(require_admin)):
         if not state.db.revoke_token(tid):
             raise HTTPException(404, "Токен не найден")
         return {"revoked": tid}
+
+    @app.get("/api/admin/tokens/{tid}")
+    def get_token_detail(tid: str, _: dict = Depends(require_admin)):
+        """Полная информация о токене (для карточки пользователя)."""
+        row = state.db.get_token_detail(tid)
+        if not row:
+            raise HTTPException(404, "Токен не найден")
+        return row
 
     def _save_settings(s: Settings) -> None:
         state.store.save(s)
@@ -723,7 +745,9 @@ def create_app(data_dir: Optional[Path] = None,
             st = state.db.user_stats(tk["id"])
             usage = state.db.usage_by_token(tk["id"])
             out.append({
-                "token_id": tk["id"], "name": tk["name"],
+                "token_id": tk["id"], "name": tk.get("name", ""),
+                "email": tk.get("email", ""),
+                "note": tk.get("note", ""),
                 "revoked": tk["revoked"], "created_at": tk["created_at"],
                 "requests": st.get("requests", 0),
                 "tokens_prompt": st.get("tokens_prompt", 0),
@@ -740,15 +764,11 @@ def create_app(data_dir: Optional[Path] = None,
 
     @app.get("/api/admin/users/{tid}")
     def admin_user_detail(tid: str, _: dict = Depends(require_admin)):
-        tk = state.db.one("SELECT id, name, created_at, revoked FROM tokens "
-                          "WHERE id=?", (tid,))
+        tk = state.db.get_token_detail(tid)
         if not tk:
             raise HTTPException(404, "Пользователь (токен) не найден")
-        stats = state.db.user_stats(tid)
-        days = state.db.usage_by_day(tid)
-        arch_total, arch_items = state.db.list_archived(tid, limit=200)
-        return {**tk, "stats": stats, "by_day": days,
-                "archived_total": arch_total, "archived_items": arch_items}
+        # get_token_detail уже возвращает stats/by_day/archived_total
+        return tk
 
     # ----------------------------------------------------------- интерфейс
     @app.get("/", include_in_schema=False)

@@ -14,6 +14,8 @@ CREATE TABLE IF NOT EXISTS tokens (
     id          TEXT PRIMARY KEY,
     name        TEXT NOT NULL,
     token_hash  TEXT NOT NULL UNIQUE,
+    email       TEXT DEFAULT '',
+    note        TEXT DEFAULT '',
     created_at  TEXT NOT NULL,
     revoked     INTEGER NOT NULL DEFAULT 0
 );
@@ -145,6 +147,13 @@ class DB:
 
     def _migrate(self) -> None:
         """Мягкая миграция старых БД: добавить новые колонки, если их нет."""
+        # Миграция токенов: email и note
+        tcols = {r["name"] for r in self.query("PRAGMA table_info(tokens)")}
+        if "email" not in tcols:
+            self.execute("ALTER TABLE tokens ADD COLUMN email TEXT DEFAULT ''")
+        if "note" not in tcols:
+            self.execute("ALTER TABLE tokens ADD COLUMN note TEXT DEFAULT ''")
+        
         cols = {r["name"] for r in self.query("PRAGMA table_info(requests)")}
         if "conversation_id" not in cols:
             self.execute("ALTER TABLE requests ADD COLUMN conversation_id TEXT")
@@ -265,10 +274,11 @@ class DB:
                 raise
 
     # ------------------------------------------------------------------ tokens
-    def add_token(self, tid: str, name: str, token_hash: str) -> None:
+    def add_token(self, tid: str, name: str, token_hash: str,
+                  email: str = "", note: str = "") -> None:
         self.execute(
-            "INSERT INTO tokens(id, name, token_hash, created_at) VALUES(?,?,?,?)",
-            (tid, name, token_hash, now_iso()),
+            "INSERT INTO tokens(id, name, token_hash, email, note, created_at) VALUES(?,?,?,?,?,?)",
+            (tid, name, token_hash, email or "", note or "", now_iso()),
         )
 
     def find_token_by_hash(self, token_hash: str) -> Optional[dict[str, Any]]:
@@ -278,13 +288,47 @@ class DB:
 
     def list_tokens(self) -> list[dict[str, Any]]:
         return self.query(
-            "SELECT id, name, token_hash, created_at, revoked FROM tokens "
+            "SELECT id, name, email, note, token_hash, created_at, revoked FROM tokens "
             "ORDER BY created_at DESC"
         )
 
     def revoke_token(self, tid: str) -> bool:
         cur = self.execute("UPDATE tokens SET revoked=1 WHERE id=?", (tid,))
         return cur.rowcount > 0
+
+    def update_token(self, tid: str, email: Optional[str] = None,
+                     note: Optional[str] = None) -> bool:
+        """Обновить email и/или заметку токена."""
+        updates = []
+        params: list = []
+        if email is not None:
+            updates.append("email=?")
+            params.append(email or "")
+        if note is not None:
+            updates.append("note=?")
+            params.append(note or "")
+        if not updates:
+            return False
+        params.append(tid)
+        cur = self.execute(
+            "UPDATE tokens SET " + ", ".join(updates) + " WHERE id=?",
+            tuple(params))
+        return cur.rowcount > 0
+
+    def get_token_detail(self, tid: str) -> Optional[dict[str, Any]]:
+        """Полная информация о токене (для карточки пользователя)."""
+        row = self.one(
+            "SELECT id, name, email, note, token_hash, created_at, revoked FROM tokens WHERE id=?",
+            (tid,))
+        if not row:
+            return None
+        # добавляем статистику
+        row["usage"] = self.usage_by_token(tid)
+        row["stats"] = self.user_stats(tid)
+        row["by_day"] = self.usage_by_day(tid)
+        arch_total, _ = self.list_archived(token_id=tid, limit=1)
+        row["archived_total"] = arch_total[0] if arch_total else 0
+        return row
 
     # --------------------------------------------------------------- requests
     def add_request(self, rid: str, token_id: str, prompt: str,
@@ -321,7 +365,7 @@ class DB:
         pos = int(row["position"]) if row and row["position"] is not None else 0
         return status, pos
 
-    def refresh_positions(self) -> None:
+    def refresh_positions(self, paused: bool = False) -> None:
         """Пересчитать номера очереди для всех queued-заявок.
 
         Вызывается при каждом изменении состава очереди: добавление
@@ -330,7 +374,15 @@ class DB:
         пересчитываются заново.
         
         Номера: processing=NULL (вне очереди), queued=1,2,3... (1-based).
+        
+        При paused=True все queued-заявки получают position=NULL
+        (шлюз на паузе — нет активного запроса).
         """
+        if paused:
+            # шлюз на паузе: все queued получают NULL (нет активного запроса)
+            self.execute("UPDATE requests SET position=NULL WHERE status='queued'")
+            return
+        
         snap = self.queue_snapshot()  # processing первым, затем queued по seq
 
         # Получаем статусы всех заявок в снимке
