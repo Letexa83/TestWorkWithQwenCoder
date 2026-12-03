@@ -435,9 +435,7 @@ def create_app(data_dir: Optional[Path] = None,
             if r["id"] == cur:
                 r["in_worker"] = True
             tm = state.db.timings(r)
-            r["queue_time_hms"] = tm["queue_time_hms"]
-            r["llm_time_hms"] = tm["llm_time_hms"]
-            r["total_time_hms"] = tm["total_time_hms"]
+            r.update(tm)
         return {"total": total, "items": rows}
 
     @app.get("/api/admin/requests/{rid}")

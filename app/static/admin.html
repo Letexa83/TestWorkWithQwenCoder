@@ -19,7 +19,7 @@ table{width:100%;border-collapse:collapse;font-size:13px}th,td{padding:6px 8px;b
 code{background:#0d1220;padding:2px 6px;border-radius:4px;word-break:break-all}
 .msg{margin-top:10px;font-size:13px;white-space:pre-wrap}.msg.ok{color:var(--ok)}.msg.err{color:var(--err)}
 .badge{padding:2px 8px;border-radius:10px;font-size:12px;background:#2b3650}
-.b-queued{background:#3a4a68}.b-processing{background:#7a5a1e}.b-done{background:#1e5c40}.b-failed{background:#7a2630}
+.b-queued{background:#3a4a68}.b-processing{background:#7a5a1e}.b-done{background:#1e5c40}.b-failed{background:#7a2630}.b-suspended{background:#6d2f7a}
 .grid2{display:grid;grid-template-columns:1fr 1fr;gap:8px}
 #login input{width:auto;flex:1}#login{display:flex;gap:8px}
 .card.wide{grid-column:1/-1}
@@ -78,7 +78,7 @@ td.mono,code{font-family:Consolas,Menlo,monospace}
         <select id="fStatus" onchange="REQ.page=0;loadRequests()">
           <option value="">все</option><option value="queued">в очереди</option>
           <option value="processing">в работе</option><option value="done">выполнены</option>
-          <option value="failed">ошибки</option>
+          <option value="failed">ошибки</option><option value="suspended">🛡 приостановлены (инъекция)</option>
         </select></div>
       <div><label>Токен клиента</label><select id="fToken" onchange="REQ.page=0;loadRequests()"></select></div>
       <div><label>Дата с</label><input type="date" id="fFrom" onchange="REQ.page=0;loadRequests()"></div>
@@ -94,8 +94,9 @@ td.mono,code{font-family:Consolas,Menlo,monospace}
     <div class="tblwrap"><table>
       <thead><tr><th><input type="checkbox" id="ckAll" style="width:auto" onchange="toggleAll(this)"></th>
         <th>ID</th><th>Клиент</th><th>Статус</th><th>Позиция</th><th>Поп.</th>
-        <th>Промпт</th><th>Токены (p/c/всего)</th><th>Создан</th><th>Завершён</th></tr></thead>
-      <tbody id="reqRows"><tr><td colspan="10">Войдите в админ-панель…</td></tr></tbody>
+        <th>Промпт</th><th>Токены (p/c/всего)</th><th>Очередь</th><th>LLM</th><th>Всего</th>
+        <th>Создан</th><th>Завершён</th></tr></thead>
+      <tbody id="reqRows"><tr><td colspan="12">Войдите в админ-панель…</td></tr></tbody>
     </table></div>
     <div class="pager"><button class="secondary" onclick="reqPage(-1)">← Назад</button>
       <span id="reqPageInfo"></span>
@@ -220,7 +221,8 @@ async function loadStats(){
 // ------------------------------------------------- очередь / таблица запросов
 const REQ={page:0,total:0,sel:new Set()};   // sel — выбранные чекбоксами id (переживают автообновление)
 const ARCH={page:0,total:0,sel:new Set()};
-const ST_RU={queued:"в очереди",processing:"в работе",done:"выполнен",failed:"ошибка"};
+const ST_RU={queued:"в очереди",processing:"в работе",done:"выполнен",failed:"ошибка",suspended:"🛡 приостановлен"};
+function fmtDur(s){if(s==null)return "—";s=Math.round(+s);const m=Math.floor(s/60),sec=s%60;return m?`${m}м ${sec}с`:`${sec}с`;}
 function esc(x){return String(x??"").replace(/[&<>"]/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));}
 async function fillTokenFilter(){
   try{
@@ -263,9 +265,10 @@ async function loadRequests(){
         <td>${r.attempts}</td>
         <td title="${esc(r.prompt_preview)}">${esc((r.prompt_preview||"").slice(0,60))}${(r.prompt_preview||"").length>60?"…":""}</td>
         <td>${r.tokens_total!=null?`${r.tokens_prompt??0}/${r.tokens_completion??0}/${r.tokens_total}`:"—"}</td>
+        <td title="в очереди / ответ LLM / всего">${fmtDur(r.queue_seconds)} · ${fmtDur(r.llm_seconds)} · ${fmtDur(r.total_seconds)}</td>
         <td>${(r.created_at||"").replace("T"," ").slice(5,19)}</td>
         <td>${(r.finished_at||"—").replace?.("T"," ").slice(5,19)??"—"}</td>
-      </tr>`).join(""):`<tr><td colspan="10">Нет запросов по выбранному фильтру</td></tr>`;
+      </tr>`).join(""):`<tr><td colspan="12">Нет запросов по выбранному фильтру</td></tr>`;
     $("ckAll").checked=d.items.length>0&&d.items.every(r=>REQ.sel.has(r.id)||["queued","processing"].includes(r.status));
     const from=REQ.total?REQ.page*limit+1:0,to=Math.min(REQ.page*limit+limit,REQ.total);
     $("reqPageInfo").textContent=`${from}–${to} из ${REQ.total}`;
@@ -300,6 +303,19 @@ async function openReq(id){
   try{
     const r=await api("/api/admin/requests/"+id);
     $("mTitle").textContent="Запрос "+r.id;
+    const tm=r.timings||{};
+    let injBlock="";
+    if(r.status==="suspended"||(r.injection_score??0)>0&&(r.injection_reasons||[]).length){
+      const reasons=(r.injection_reasons||[]).map(x=>`<li>${esc(x)}</li>`).join("");
+      const matches=(r.injection_matches||[]).map(m=>`<li><b>${esc(m.rule||"")}</b> ${esc(m.severity?"("+m.severity+")":"")}: <code>${esc(m.text||m.sample||m.matched||"")}</code></li>`).join("");
+      injBlock=`<label style="color:#c98fe0;margin-top:12px">🛡 Подозрение на prompt-инъекцию (score: ${r.injection_score??0}) — почему приостановлен:</label>
+        <ul style="margin:4px 0 8px 20px;font-size:13px">${reasons}${matches}</ul>
+        ${r.error?`<pre>${esc(r.error)}</pre>`:""}
+        <div style="display:flex;gap:8px;margin-top:6px">
+          <button onclick="injDecision('${r.id}','release')">✔ Опровергнуть (вернуть в очередь)</button>
+          <button class="secondary" onclick="injDecision('${r.id}','confirm')">✘ Подтвердить инъекцию (отклонить)</button>
+        </div>`;
+    }
     $("mBody").innerHTML=`
       <table>
         <tr><td>Клиент (токен)</td><td>${esc(r.token_name||r.token_id)}</td></tr>
@@ -308,14 +324,29 @@ async function openReq(id){
         <tr><td>Модель</td><td>${esc(r.model||"(профиль по умолчанию)")}</td></tr>
         <tr><td>Попыток</td><td>${r.attempts}</td></tr>
         <tr><td>Создан / начался / завершился</td><td>${esc(r.created_at)} / ${esc(r.started_at||"—")} / ${esc(r.finished_at||"—")}</td></tr>
+        <tr><td>⏱ Время в очереди</td><td>${fmtDur(tm.queue_seconds)} (${tm.queue_seconds??"—"} c)</td></tr>
+        <tr><td>⏱ Ответ LLM (ушёл → получен)</td><td>${fmtDur(tm.llm_seconds)} (${tm.llm_seconds??"—"} c)</td></tr>
+        <tr><td>⏱ Всего (очередь + обработка)</td><td>${fmtDur(tm.total_seconds)} (${tm.total_seconds??"—"} c)</td></tr>
         <tr><td>Токены</td><td>prompt: ${r.tokens_prompt??"—"}, completion: ${r.tokens_completion??"—"}, всего: ${r.tokens_total??"—"}</td></tr>
       </table>
+      ${injBlock}
       <label style="margin-top:12px">Промпт</label><pre>${esc(r.prompt)}</pre>
       ${r.response?`<label>Ответ LLM</label><pre>${esc(r.response)}</pre>`:""}
       ${r.error?`<label style="color:var(--err)">Ошибка</label><pre>${esc(r.error)}</pre>`:""}
       ${r.llm_messages&&r.llm_messages.length?`<label>Контекст, отправленный в LLM (${r.llm_messages.length} сообщ.) <button class="ghost" onclick="copyCtx()">📋 Скопировать всё</button></label><pre id="ctxPre" style="max-height:480px;overflow:auto">${r.llm_messages.map(m=>`[${m.role}] ${esc(m.content||"")}`).join("\n\n")}</pre>`:""}`;
     $("modal").style.display="flex";
   }catch(e){alert("Не удалось открыть запрос: "+e.message);}
+}
+async function injDecision(id,action){
+  const act=action==="release"
+    ?{url:"/api/admin/requests/"+id+"/release",msg:"Заявка опровергнута и возвращена в очередь."}
+    :{url:"/api/admin/requests/"+id+"/confirm-injection",msg:"Инъекция подтверждена, заявка отклонена (failed)."};
+  if(action==="confirm"&&!confirm("Подтвердить, что это prompt-инъекция? Заявка будет отклонена со статусом 'ошибка' и не уйдёт в LLM."))return;
+  try{
+    await api(act.url,{method:"POST"});
+    closeModal();loadRequests();loadUsers();loadStats();
+    say("reqMsg","✔ "+act.msg);
+  }catch(e){alert("Ошибка: "+e.message);}
 }
 function copyCtx(){const el=document.getElementById("ctxPre");if(!el)return;navigator.clipboard.writeText(el.textContent).then(()=>alert("Контекст скопирован в буфер"));}
 function closeModal(){$("modal").style.display="none";}

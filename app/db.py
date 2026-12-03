@@ -255,9 +255,11 @@ class DB:
              now_iso() if suspect else None),
         )
         self.refresh_positions()
+        if suspect:
+            return status, None
         row = self.one("SELECT position FROM requests WHERE id=?", (rid,))
         pos = int(row["position"]) if row and row["position"] is not None else 0
-        return status, (0 if suspect else pos)
+        return status, pos
 
     def refresh_positions(self) -> None:
         """Пересчитать номера очереди для всех queued-заявок.
@@ -301,6 +303,8 @@ class DB:
             if not row:
                 return None
             req = dict(row)
+            # attempts инкрементируется только при РЕАЛЬНОЙ отправке в LLM
+            # (worker -> begin_llm_attempt); здесь лишь захват заявки.
             c.execute(
                 "UPDATE requests SET status='processing', started_at=?, "
                 "position=NULL WHERE id=? AND status='queued'",
