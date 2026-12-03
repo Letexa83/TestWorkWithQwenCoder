@@ -254,6 +254,30 @@ def create_app(data_dir: Optional[Path] = None,
                                  if state.worker else None)
         return st
 
+    @app.get("/api/admin/requests")
+    def admin_requests(status: Optional[str] = None,
+                      token_id: Optional[str] = None,
+                      limit: int = 100, offset: int = 0,
+                      _: dict = Depends(require_admin)):
+        limit = max(1, min(limit, 500))
+        total, rows = state.db.list_requests(status, token_id, limit, offset)
+        cur = (state.worker.current_request_id if state.worker else None)
+        for r in rows:
+            r.pop("response_len", None)
+            if r["id"] == cur:
+                r["in_worker"] = True
+        return {"total": total, "items": rows}
+
+    @app.get("/api/admin/requests/{rid}")
+    def admin_request_detail(rid: str, _: dict = Depends(require_admin)):
+        req = state.db.get_request(rid)
+        if not req:
+            raise HTTPException(404, "Запрос не найден")
+        t = state.db.one("SELECT id, name FROM tokens WHERE id=?",
+                         (req["token_id"],))
+        req["token_name"] = t["name"] if t else None
+        return req
+
     # ----------------------------------------------------------- интерфейс
     @app.get("/", include_in_schema=False)
     def admin_ui():

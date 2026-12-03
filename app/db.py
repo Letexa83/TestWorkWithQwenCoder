@@ -177,6 +177,29 @@ class DB:
                    tokens_total=tot["t"])
         return out
 
+    def list_requests(self, status: Optional[str] = None,
+                     token_id: Optional[str] = None, limit: int = 100,
+                     offset: int = 0) -> tuple[int, list[dict[str, Any]]]:
+        where, params = [], []
+        if status:
+            where.append("r.status=?"); params.append(status)
+        if token_id:
+            where.append("r.token_id=?"); params.append(token_id)
+        wsql = ("WHERE " + " AND ".join(where)) if where else ""
+        total = self.one(
+            f"SELECT COUNT(*) c FROM requests r {wsql}", tuple(params))["c"]
+        rows = self.query(
+            "SELECT r.id, r.token_id, t.name AS token_name, r.model, r.status, "
+            "r.position, r.attempts, r.error, r.created_at, r.started_at, "
+            "r.finished_at, r.tokens_prompt, r.tokens_completion, r.tokens_total, "
+            "SUBSTR(r.prompt,1,200) AS prompt_preview, "
+            "LENGTH(r.response) AS response_len "
+            f"FROM requests r LEFT JOIN tokens t ON t.id=r.token_id {wsql} "
+            "ORDER BY r.created_at DESC LIMIT ? OFFSET ?",
+            tuple(params) + (limit, offset),
+        )
+        return total, rows
+
     def usage_by_token(self, tid: str) -> dict[str, Any]:
         row = self.one(
             "SELECT COUNT(*) n, COALESCE(SUM(tokens_prompt),0) p, "

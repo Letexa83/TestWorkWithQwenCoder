@@ -19,8 +19,20 @@ table{width:100%;border-collapse:collapse;font-size:13px}th,td{padding:6px 8px;b
 code{background:#0d1220;padding:2px 6px;border-radius:4px;word-break:break-all}
 .msg{margin-top:10px;font-size:13px;white-space:pre-wrap}.msg.ok{color:var(--ok)}.msg.err{color:var(--err)}
 .badge{padding:2px 8px;border-radius:10px;font-size:12px;background:#2b3650}
+.b-queued{background:#3a4a68}.b-processing{background:#7a5a1e}.b-done{background:#1e5c40}.b-failed{background:#7a2630}
 .grid2{display:grid;grid-template-columns:1fr 1fr;gap:8px}
 #login input{width:auto;flex:1}#login{display:flex;gap:8px}
+.card.wide{grid-column:1/-1}
+.filters{display:flex;gap:8px;align-items:end;margin-bottom:10px}
+.filters label{margin:0}
+.filters select,.filters input{width:auto}
+.tblwrap{overflow-x:auto}
+tr.row{cursor:pointer}tr.row:hover td{background:#1d2740}
+td.mono,code{font-family:Consolas,Menlo,monospace}
+#modal{position:fixed;inset:0;background:rgba(5,8,15,.7);display:none;align-items:center;justify-content:center;padding:20px;z-index:10}
+#modal .mcard{background:var(--card);border:1px solid #2b3650;border-radius:10px;max-width:820px;width:100%;max-height:85vh;overflow:auto;padding:18px}
+#modal pre{white-space:pre-wrap;word-break:break-word;background:#0d1220;border-radius:6px;padding:10px;font-size:13px;max-height:300px;overflow:auto}
+.pager{display:flex;gap:8px;align-items:center;margin-top:10px;font-size:13px;color:var(--mut)}
 </style>
 </head>
 <body>
@@ -58,14 +70,46 @@ code{background:#0d1220;padding:2px 6px;border-radius:4px;word-break:break-all}
     <div id="stats">—</div>
     <button class="secondary" onclick="loadStats()">Обновить</button>
   </section>
+
+  <section class="card wide"><h2>Очередь и запросы</h2>
+    <div class="filters">
+      <div><label>Статус</label>
+        <select id="fStatus" onchange="REQ.page=0;loadRequests()">
+          <option value="">все</option><option value="queued">в очереди</option>
+          <option value="processing">в работе</option><option value="done">выполнены</option>
+          <option value="failed">ошибки</option>
+        </select></div>
+      <div><label>Токен клиента</label><select id="fToken" onchange="REQ.page=0;loadRequests()"></select></div>
+      <div><label>Показывать по</label>
+        <select id="fLimit" onchange="REQ.page=0;loadRequests()">
+          <option>25</option><option selected>50</option><option>100</option><option>200</option>
+        </select></div>
+      <button class="secondary" onclick="loadRequests()">↻ Обновить</button>
+    </div>
+    <div class="tblwrap"><table>
+      <thead><tr><th>ID</th><th>Клиент</th><th>Статус</th><th>Позиция</th><th>Поп.</th>
+        <th>Промпт</th><th>Токены (p/c/всего)</th><th>Создан</th><th>Завершён</th></tr></thead>
+      <tbody id="reqRows"><tr><td colspan="9">Войдите в админ-панель…</td></tr></tbody>
+    </table></div>
+    <div class="pager"><button class="secondary" onclick="reqPage(-1)">← Назад</button>
+      <span id="reqPageInfo"></span>
+      <button class="secondary" onclick="reqPage(1)">Вперёд →</button>
+      <span style="margin-left:auto">Клик по строке — подробности, промпт и ответ LLM</span></div>
+    <div class="msg" id="reqMsg"></div>
+  </section>
 </main>
+
+<div id="modal" onclick="if(event.target===this)closeModal()">
+  <div class="mcard"><h2 id="mTitle">Запрос</h2><div id="mBody"></div>
+    <button class="secondary" onclick="closeModal()">Закрыть</button></div>
+</div>
 <script>
 let ADMIN="";
 const $=id=>document.getElementById(id);
 function hdr(){return {"Authorization":"Bearer "+ADMIN,"Content-Type":"application/json"};}
 async function api(path,opt={}){opt.headers=hdr();const r=await fetch(path,opt);
   const d=await r.json().catch(()=>({}));if(!r.ok)throw new Error(d.detail||r.status);return d;}
-function login(){ADMIN=$("adminToken").value.trim();loadSettings().then(()=>{loadTokens();loadStats();}).catch(e=>alert("Ошибка входа: "+e.message));}
+function login(){ADMIN=$("adminToken").value.trim();loadSettings().then(()=>{loadTokens();loadStats();fillTokenFilter();loadRequests();}).catch(e=>alert("Ошибка входа: "+e.message));}
 function say(el,msg,ok=true){$(el).textContent=msg;$(el).className="msg "+(ok?"ok":"err");}
 
 async function loadSettings(){
@@ -102,7 +146,7 @@ async function loadTokens(){
   const d=await api("/api/admin/tokens");
   $("tokRows").innerHTML=d.tokens.map(t=>`<tr><td>${t.name}${t.revoked?" <span class='badge'>отозван</span>":""}</td><td>${t.created_at}</td><td>${t.usage.n} / ${t.usage.t}</td><td><button class='secondary' onclick="revoke('${t.id}')">Отозвать</button></td></tr>`).join("");
 }
-async function revoke(id){await api("/api/admin/tokens/"+id,{method:"DELETE"});loadTokens();}
+async function revoke(id){await api("/api/admin/tokens/"+id,{method:"DELETE"});loadTokens();fillTokenFilter();}
 async function loadStats(){
   const s=await api("/api/admin/stats");
   $("stats").innerHTML=`<table><tr><td>В очереди</td><td><b>${s.queued}</b></td></tr>
@@ -111,7 +155,75 @@ async function loadStats(){
    <tr><td>Ошибок</td><td><b>${s.failed}</b></td></tr>
    <tr><td>Токенов всего</td><td><b>${s.tokens_total}</b> (prompt ${s.tokens_prompt} + completion ${s.tokens_completion})</td></tr></table>`;
 }
-setInterval(()=>{if(ADMIN)loadStats().catch(()=>{});},5000);
+
+// ------------------------------------------------- очередь / таблица запросов
+const REQ={page:0,total:0};
+const ST_RU={queued:"в очереди",processing:"в работе",done:"выполнен",failed:"ошибка"};
+function esc(x){return String(x??"").replace(/[&<>"]/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));}
+async function fillTokenFilter(){
+  try{
+    const d=await api("/api/admin/tokens");
+    const sel=$("fToken"),cur=sel.value;
+    sel.innerHTML="<option value=''>все клиенты</option>"+
+      d.tokens.map(t=>`<option value="${t.id}">${esc(t.name)}</option>`).join("");
+    sel.value=cur;
+  }catch(e){}
+}
+async function loadRequests(){
+  if(!ADMIN)return;
+  try{
+    const limit=+$("fLimit").value||50;
+    const p=new URLSearchParams({limit,offset:REQ.page*limit});
+    if($("fStatus").value)p.set("status",$("fStatus").value);
+    if($("fToken").value)p.set("token_id",$("fToken").value);
+    const d=await api("/api/admin/requests?"+p);
+    REQ.total=d.total;
+    $("reqRows").innerHTML=d.items.length?d.items.map(r=>`
+      <tr class="row" onclick="openReq('${r.id}')">
+        <td class="mono">${r.id.slice(0,8)}…${r.in_worker?" <span class='badge b-processing'>●</span>":""}</td>
+        <td>${esc(r.token_name||"—")}</td>
+        <td><span class="badge b-${r.status}">${ST_RU[r.status]||r.status}</span>${r.status==="failed"&&r.error?` <span title="${esc(r.error)}" style="color:var(--err)">⚠</span>`:""}</td>
+        <td>${r.status==="queued"?(r.position!=null?r.position:"~"):r.status==="processing"?0:"—"}</td>
+        <td>${r.attempts}</td>
+        <td title="${esc(r.prompt_preview)}">${esc((r.prompt_preview||"").slice(0,60))}${(r.prompt_preview||"").length>60?"…":""}</td>
+        <td>${r.tokens_total!=null?`${r.tokens_prompt??0}/${r.tokens_completion??0}/${r.tokens_total}`:"—"}</td>
+        <td>${(r.created_at||"").replace("T"," ").slice(5,19)}</td>
+        <td>${(r.finished_at||"—").replace?.("T"," ").slice(5,19)??"—"}</td>
+      </tr>`).join(""):`<tr><td colspan="9">Нет запросов по выбранному фильтру</td></tr>`;
+    const from=REQ.total?REQ.page*limit+1:0,to=Math.min(REQ.page*limit+limit,REQ.total);
+    $("reqPageInfo").textContent=`${from}–${to} из ${REQ.total}`;
+    say("reqMsg","",true);
+  }catch(e){say("reqMsg","Ошибка загрузки очереди: "+e.message,false);}
+}
+function reqPage(dir){
+  const limit=+$("fLimit").value||50;
+  const next=REQ.page+dir;
+  if(next<0||next*limit>=REQ.total)return;
+  REQ.page=next;loadRequests();
+}
+async function openReq(id){
+  try{
+    const r=await api("/api/admin/requests/"+id);
+    $("mTitle").textContent="Запрос "+r.id;
+    $("mBody").innerHTML=`
+      <table>
+        <tr><td>Клиент (токен)</td><td>${esc(r.token_name||r.token_id)}</td></tr>
+        <tr><td>Статус</td><td><span class="badge b-${r.status}">${ST_RU[r.status]||r.status}</span></td></tr>
+        <tr><td>Модель</td><td>${esc(r.model||"(профиль по умолчанию)")}</td></tr>
+        <tr><td>Попыток</td><td>${r.attempts}</td></tr>
+        <tr><td>Создан / начался / завершился</td><td>${esc(r.created_at)} / ${esc(r.started_at||"—")} / ${esc(r.finished_at||"—")}</td></tr>
+        <tr><td>Токены</td><td>prompt: ${r.tokens_prompt??"—"}, completion: ${r.tokens_completion??"—"}, всего: ${r.tokens_total??"—"}</td></tr>
+      </table>
+      <label style="margin-top:12px">Промпт</label><pre>${esc(r.prompt)}</pre>
+      ${r.response?`<label>Ответ LLM</label><pre>${esc(r.response)}</pre>`:""}
+      ${r.error?`<label style="color:var(--err)">Ошибка</label><pre>${esc(r.error)}</pre>`:""}`;
+    $("modal").style.display="flex";
+  }catch(e){alert("Не удалось открыть запрос: "+e.message);}
+}
+function closeModal(){$("modal").style.display="none";}
+document.addEventListener("keydown",e=>{if(e.key==="Escape")closeModal();});
+
+setInterval(()=>{if(ADMIN){loadStats().catch(()=>{});loadRequests().catch(()=>{});}},5000);
 </script>
 </body>
 </html>
