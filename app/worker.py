@@ -1,0 +1,83 @@
+"""Worker: последовательно, по одному, отправляет заявки из очереди в LM Studio.
+
+Логика:
+ * берёт первую queued-заявку, помечает processing;
+ * обновляет номера в очереди для остальных queued;
+ * при ошибке — возврат в конец очереди (max_attempts попыток), иначе failed;
+ * при успехе — сохраняет ответ и количество токенов (prompt/completion).
+"""
+from __future__ import annotations
+
+import threading
+import time
+from typing import Callable, Optional
+
+from .config import Settings
+from .db import DB
+from .lm_client import LMStudioClient, LMStudioError
+
+
+class QueueWorker(threading.Thread):
+    def __init__(self, db: DB,
+                 settings_getter: Callable[[], Settings],
+                 client_factory: Optional[Callable[[Settings], LMStudioClient]] = None):
+        super().__init__(daemon=True, name="queue-worker")
+        self.db = db
+        self.settings_getter = settings_getter
+        self.client_factory = client_factory or (lambda s: LMStudioClient(s.active()))
+        self._stop = threading.Event()
+        self.current_request_id: Optional[str] = None
+
+    def stop(self) -> None:
+        self._stop.set()
+
+    # ------------------------------------------------------------------
+    def run(self) -> None:
+        while not self._stop.is_set():
+            try:
+                processed = self.step_once()
+            except Exception:
+                processed = False
+            if not processed:
+                self._stop.wait(self.settings_getter().poll_interval)
+
+    def step_once(self) -> bool:
+        """Один шаг обработки. True — если что-то реально обработано."""
+        settings = self.settings_getter()
+        req = self.db.next_queued()
+        if req is None:
+            self._update_positions()
+            return False
+
+        rid = req["id"]
+        self.db.mark_processing(rid)
+        self.current_request_id = rid
+        self._update_positions()
+
+        attempts = int(req["attempts"]) + 1
+        try:
+            client = self.client_factory(settings)
+            result = client.chat(req["prompt"], model=req.get("model"))
+            self.db.mark_done(rid, result["text"],
+                              result["tokens_prompt"], result["tokens_completion"])
+        except LMStudioError as e:
+            if attempts >= settings.max_attempts:
+                self.db.mark_failed(rid, attempts, str(e))
+            else:
+                self.db.requeue(rid, attempts, str(e))
+        except Exception as e:  # страховка от непредвиденного
+            if attempts >= settings.max_attempts:
+                self.db.mark_failed(rid, attempts, f"Внутренняя ошибка: {e}")
+            else:
+                self.db.requeue(rid, attempts, f"Внутренняя ошибка: {e}")
+        finally:
+            self.current_request_id = None
+        return True
+
+    def _update_positions(self) -> None:
+        """Актуализировать номер в очереди для всех queued-заявок."""
+        snapshot = self.db.queue_snapshot()
+        for idx, rid in enumerate(snapshot):
+            # позиция = место среди queued (processing-заявка идёт первой в снимке)
+            pos = idx  # 0 для processing, 1..N для queued
+            self.db.set_position(rid, pos if pos > 0 else None)

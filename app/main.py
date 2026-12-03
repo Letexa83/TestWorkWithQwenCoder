@@ -1,0 +1,252 @@
+"""FastAPI-приложение: REST API + админ-интерфейс + тестовый чат."""
+from __future__ import annotations
+
+import os
+from contextlib import asynccontextmanager
+from pathlib import Path
+from typing import Optional
+
+from fastapi import Depends, FastAPI, Header, HTTPException, Request
+from fastapi.responses import FileResponse, JSONResponse
+from pydantic import BaseModel, Field
+
+from .auth import (extract_bearer, generate_token, hash_token)
+from .config import ConfigStore, LMProfile, Settings
+from .db import DB, new_id
+from .lm_client import LMStudioClient
+from .worker import QueueWorker
+
+BASE_DIR = Path(__file__).resolve().parent
+STATIC_DIR = BASE_DIR / "static"
+
+
+# ------------------------------------------------------------------ models
+class TokenCreate(BaseModel):
+    name: str = Field(min_length=1, max_length=120)
+
+
+class QueryIn(BaseModel):
+    prompt: str = Field(min_length=1)
+    model: Optional[str] = None
+
+
+class ProfileIn(BaseModel):
+    name: str
+    base_url: str = "http://127.0.0.1:1234/v1"
+    api_key: str = ""
+    model: str = ""
+    temperature: float = 0.7
+    max_tokens: int = 1024
+    timeout: float = 300.0
+
+
+# ------------------------------------------------------------------- state
+class AppState:
+    def __init__(self):
+        self.settings: Settings = None  # type: ignore
+        self.store: ConfigStore = None   # type: ignore
+        self.db: DB = None               # type: ignore
+        self.worker: QueueWorker = None  # type: ignore
+
+
+def create_app(data_dir: Optional[Path] = None,
+               config_path: Optional[Path] = None,
+               start_worker: bool = True,
+               client_factory=None) -> FastAPI:
+    data_dir = Path(data_dir or os.environ.get("AIGW_DATA_DIR", "./data"))
+    config_path = Path(config_path or data_dir / "config.json")
+    state = AppState()
+    state.store = ConfigStore(config_path)
+    state.settings = state.store.load()
+    db_path = state.settings.db_path or str(data_dir / "service.db")
+    state.db = DB(db_path)
+
+    @asynccontextmanager
+    async def lifespan(_: FastAPI):
+        if start_worker:
+            state.worker = QueueWorker(state.db, lambda: state.settings,
+                                       client_factory=client_factory)
+            state.worker.start()
+        yield
+        if state.worker:
+            state.worker.stop()
+
+    app = FastAPI(title="AI Gateway Service", version="1.0.0",
+                  lifespan=lifespan)
+    app.state.s = state
+
+    # ------------------------------------------------------- dependencies
+    def require_user(authorization: Optional[str] = Header(None)) -> dict:
+        token = extract_bearer(authorization)
+        if not token:
+            raise HTTPException(401, "Требуется заголовок Authorization: Bearer <token>")
+        row = state.db.find_token_by_hash(hash_token(token))
+        if not row:
+            raise HTTPException(403, "Токен недействителен или отозван")
+        return row
+
+    def require_admin(authorization: Optional[str] = Header(None)) -> dict:
+        token = extract_bearer(authorization)
+        admin = state.settings.admin_token
+        if not admin:
+            raise HTTPException(503, "Админ-токен не задан (AIGW_ADMIN_TOKEN)")
+        if not token or token != admin:
+            raise HTTPException(403, "Неверный админ-токен")
+        return {}
+
+    # ------------------------------------------------------------- public
+    @app.get("/api/health")
+    def health():
+        prof = state.settings.active()
+        return {"status": "ok", "profile": prof.name,
+                "lm_studio_url": prof.base_url}
+
+    @app.post("/api/query", status_code=202)
+    def submit_query(q: QueryIn, tok: dict = Depends(require_user)):
+        rid = new_id()
+        state.db.add_request(rid, tok["id"], q.prompt, q.model)
+        pos = len([i for i in state.db.queue_snapshot() if i != rid])
+        return {"request_id": rid, "status": "queued",
+                "queue_position": max(pos, 0)}
+
+    @app.get("/api/query/{rid}/position")
+    def query_position(rid: str, tok: dict = Depends(require_user)):
+        req = _get_owned(rid, tok)
+        if req["status"] in ("done", "failed"):
+            return {"request_id": rid, "status": req["status"],
+                    "queue_position": None}
+        snap = state.db.queue_snapshot()
+        pos = snap.index(rid) if rid in snap else None
+        return {"request_id": rid, "status": req["status"],
+                "queue_position": pos}  # 0 = обрабатывается сейчас
+
+    @app.get("/api/query/{rid}")
+    def query_result(rid: str, tok: dict = Depends(require_user)):
+        req = _get_owned(rid, tok)
+        out = {
+            "request_id": rid,
+            "status": req["status"],
+            "created_at": req["created_at"],
+            "finished_at": req["finished_at"],
+            "attempts": req["attempts"],
+        }
+        if req["status"] == "done":
+            out["response"] = req["response"]
+            out["tokens"] = {"prompt": req["tokens_prompt"],
+                             "completion": req["tokens_completion"],
+                             "total": req["tokens_total"]}
+        elif req["status"] == "failed":
+            out["error"] = req["error"]
+        else:
+            snap = state.db.queue_snapshot()
+            out["queue_position"] = snap.index(rid) if rid in snap else None
+        return out
+
+    def _get_owned(rid: str, tok: dict) -> dict:
+        req = state.db.get_request(rid)
+        if not req or req["token_id"] != tok["id"]:
+            raise HTTPException(404, "Заявка не найдена")
+        return req
+
+    # -------------------------------------------------------------- admin
+    @app.post("/api/admin/tokens", status_code=201)
+    def create_token(body: TokenCreate, _: dict = Depends(require_admin)):
+        token = generate_token()
+        tid = new_id()
+        state.db.add_token(tid, body.name, hash_token(token))
+        # сам токен возвращается ОДИН раз; в БД — только hash
+        return {"token_id": tid, "name": body.name, "token": token}
+
+    @app.get("/api/admin/tokens")
+    def list_tokens(_: dict = Depends(require_admin)):
+        rows = state.db.list_tokens()
+        for r in rows:
+            r.pop("token_hash", None)
+            r["usage"] = state.db.usage_by_token(r["id"])
+        return {"tokens": rows}
+
+    @app.delete("/api/admin/tokens/{tid}")
+    def revoke_token(tid: str, _: dict = Depends(require_admin)):
+        if not state.db.revoke_token(tid):
+            raise HTTPException(404, "Токен не найден")
+        return {"revoked": tid}
+
+    def _save_settings(s: Settings) -> None:
+        state.store.save(s)
+        state.settings = s
+
+    @app.get("/api/admin/settings")
+    def get_settings(_: dict = Depends(require_admin)):
+        s = state.settings.to_dict()
+        for p in s["profiles"]:
+            if p.get("api_key"):
+                p["api_key"] = "***"  # ключ не отдаём наружу
+        return s
+
+    @app.put("/api/admin/settings")
+    def put_settings(body: dict, _: dict = Depends(require_admin)):
+        try:
+            merged = Settings.from_dict({**state.settings.to_dict(), **body})
+        except Exception as e:
+            raise HTTPException(400, f"Некорректные настройки: {e}")
+        if not merged.profiles:
+            raise HTTPException(400, "Нужен хотя бы один профиль LM Studio")
+        names = [p.name for p in merged.profiles]
+        if merged.active_profile not in names:
+            raise HTTPException(400, "active_profile отсутствует в profiles")
+        _save_settings(merged)
+        return {"saved": True, "active_profile": merged.active_profile}
+
+    @app.post("/api/admin/profiles", status_code=201)
+    def upsert_profile(body: ProfileIn, _: dict = Depends(require_admin)):
+        s = state.settings
+        prof = LMProfile(**body.model_dump())
+        found = False
+        for i, p in enumerate(s.profiles):
+            if p.name == prof.name:
+                s.profiles[i] = prof
+                found = True
+        if not found:
+            s.profiles.append(prof)
+        _save_settings(s)
+        return {"saved": prof.name}
+
+    @app.post("/api/admin/profiles/{name}/activate")
+    def activate_profile(name: str, _: dict = Depends(require_admin)):
+        s = state.settings
+        try:
+            s.profile(name)
+        except KeyError:
+            raise HTTPException(404, f"Профиль '{name}' не найден")
+        s.active_profile = name
+        _save_settings(s)
+        return {"active_profile": name}
+
+    @app.post("/api/admin/test-connection")
+    def test_connection(_: dict = Depends(require_admin)):
+        ok = LMStudioClient(state.settings.active()).health()
+        return {"lm_studio_reachable": ok,
+                "url": state.settings.active().base_url}
+
+    @app.get("/api/admin/stats")
+    def stats(_: dict = Depends(require_admin)):
+        st = state.db.stats()
+        st["current_request"] = (state.worker.current_request_id
+                                 if state.worker else None)
+        return st
+
+    # ----------------------------------------------------------- интерфейс
+    @app.get("/", include_in_schema=False)
+    def admin_ui():
+        return FileResponse(STATIC_DIR / "admin.html")
+
+    @app.get("/chat", include_in_schema=False)
+    def chat_ui():
+        return FileResponse(STATIC_DIR / "chat.html")
+
+    @app.exception_handler(Exception)
+    async def unhandled(_: Request, exc: Exception):
+        return JSONResponse({"detail": f"Внутренняя ошибка: {exc}"},
+                            status_code=500)
+
+    return app

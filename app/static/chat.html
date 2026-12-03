@@ -1,0 +1,72 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<title>Тестовый чат — AI Gateway</title>
+<style>
+:root{--bg:#0f1420;--card:#171e2e;--acc:#4f8cff;--txt:#dbe2f0;--mut:#8b95ab;--ok:#3ecf8e;--err:#ff6b6b}
+*{box-sizing:border-box}body{margin:0;font:14px/1.5 "Segoe UI",Arial,sans-serif;background:var(--bg);color:var(--txt);display:flex;flex-direction:column;height:100vh}
+header{padding:12px 20px;background:var(--card);border-bottom:1px solid #232c42;display:flex;gap:10px;align-items:center;flex-wrap:wrap}
+h1{font-size:16px;margin:0 12px 0 0}
+input,button{padding:8px 10px;border-radius:6px;border:1px solid #2b3650;background:#0d1220;color:var(--txt)}
+button{background:var(--acc);border:none;color:#fff;font-weight:600;cursor:pointer}
+#chat{flex:1;overflow-y:auto;padding:18px 22px;display:flex;flex-direction:column;gap:12px}
+.msg{max-width:75%;padding:10px 14px;border-radius:12px;white-space:pre-wrap}
+.user{align-self:flex-end;background:#26436e}.bot{align-self:flex-start;background:var(--card);border:1px solid #232c42}
+.meta{font-size:11px;color:var(--mut);margin-top:6px}
+.status{align-self:flex-start;font-size:12px;color:var(--mut);background:#12182866;padding:6px 12px;border-radius:10px}
+#bar{display:flex;gap:10px;padding:14px 22px;background:var(--card);border-top:1px solid #232c42}
+#prompt{flex:1}#sendBtn{min-width:110px}
+.err{color:var(--err)}.ok{color:var(--ok)}
+</style>
+</head>
+<body>
+<header>
+  <h1>💬 Тестовый чат</h1>
+  <input id="base" placeholder="URL сервиса" value="" style="width:260px">
+  <input id="token" type="password" placeholder="API-токен (aigw-...)" style="flex:1;min-width:220px">
+  <span id="conn"></span>
+</header>
+<div id="chat"><div class="status">Введите адрес сервиса и токен (выдаётся в админ-панели), напишите вопрос и нажмите «Отправить».</div></div>
+<div id="bar">
+  <textarea id="prompt" rows="2" placeholder="Введите текст промта..." style="flex:1;resize:vertical"></textarea>
+  <button id="sendBtn" onclick="send()">Отправить</button>
+</div>
+<script>
+const $=id=>document.getElementById(id);
+$("base").value=location.origin.startsWith("http")?location.origin:"http://127.0.0.1:8000";
+function H(){return {"Authorization":"Bearer "+$("token").value.trim(),"Content-Type":"application/json"};}
+function add(cls,html){const d=document.createElement("div");d.className="msg "+cls;d.innerHTML=html;$("chat").appendChild(d);$("chat").scrollTop=1e9;return d;}
+function status(t){let s=$("chat").querySelector(".status:last-child");if(!s){s=document.createElement("div");s.className="status";}s.textContent=t;$("chat").appendChild(s);$("chat").scrollTop=1e9;return s;}
+async function api(path,opt={}){opt.headers=H();const r=await fetch($("base").value+path,opt);
+  const d=await r.json().catch(()=>({}));if(!r.ok)throw new Error(d.detail||("HTTP "+r.status));return d;}
+
+async function send(){
+  const text=$("prompt").value.trim();if(!text)return;
+  if(!$("token").value.trim()){alert("Укажите API-токен");return;}
+  add("user",escapeHtml(text));$("prompt").value="";$("sendBtn").disabled=true;
+  try{
+    // 1. отправить запрос -> получить ИД
+    const q=await api("/api/query",{method:"POST",body:JSON.stringify({prompt:text})});
+    const st=status(`ИД запроса: ${q.request_id} · позиция в очереди: ${q.queue_position}`);
+    // 2. опрашивать очередь/результат
+    while(true){
+      await sleep(700);
+      const res=await api("/api/query/"+q.request_id);
+      if(res.status==="queued"){st.textContent=`Ожидание... позиция в очереди: ${res.queue_position}`;}
+      else if(res.status==="processing"){st.textContent="🤖 Обрабатывается моделью...";}
+      else if(res.status==="done"){st.remove();
+        add("bot",escapeHtml(res.response)+`<div class='meta'>tokens: prompt ${res.tokens.prompt} + completion ${res.tokens.completion} = ${res.tokens.total}</div>`);break;}
+      else if(res.status==="failed"){st.remove();add("bot",`<span class='err'>Ошибка после ${res.attempts} попыток:</span> ${escapeHtml(res.error||"")}`);break;}
+    }
+  }catch(e){status("");add("bot","<span class='err'>"+escapeHtml(e.message)+"</span>");}
+  $("sendBtn").disabled=false;$("prompt").focus();
+}
+const sleep=ms=>new Promise(r=>setTimeout(r,ms));
+function escapeHtml(s){return (s||"").replace(/[&<>"]/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));}
+$("prompt").addEventListener("keydown",e=>{if(e.key==="Enter"&&!e.shiftKey){e.preventDefault();send();}});
+(async()=>{try{const h=await fetch($("base").value+"/api/health");const d=await h.json();
+  $("conn").innerHTML="<span class='ok'>● сервис онлайн</span>";}catch{$("conn").innerHTML="<span class='err'>● сервис недоступен</span>";}})();
+</script>
+</body>
+</html>
