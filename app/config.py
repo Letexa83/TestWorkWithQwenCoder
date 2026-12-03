@@ -39,6 +39,8 @@ class Settings:
     admin_token: str = ""                  # токен для админ-API (выдача токенов/настройки)
     max_attempts: int = 3                  # попыток отправки запроса в LM Studio
     poll_interval: float = 0.5             # периодичность цикла очереди, сек
+    injection_check: bool = True           # детекция prompt-инъекций при приёме
+                                           # запроса (подозрительные -> suspended)
     context_max_messages: int = 200        # пар истории диалога, передаваемых в LLM
                                            # (контекст собирается целиком; ограничение
                                            # — страховка от переполнения окна модели)

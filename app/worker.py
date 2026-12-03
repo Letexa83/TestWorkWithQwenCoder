@@ -16,6 +16,7 @@ from typing import Callable, Optional
 from .config import Settings
 from .db import DB
 from .lm_client import LMStudioClient, LMStudioError
+from .prompt_guard import analyze_prompt
 
 
 class QueueWorker(threading.Thread):
@@ -58,6 +59,24 @@ class QueueWorker(threading.Thread):
 
         attempts = int(req["attempts"]) + 1
         try:
+            # повторная проверка при отправке (после requeue заявка уже
+            # прошла первичную проверку на входе; здесь — страховка от
+            # ручного возврата в queued)
+            if (settings.injection_check and attempts > 1
+                    and not req.get("injection_score")):
+                # заявки, уже проверенные и отпущенные админом
+                # (injection_score>0), повторно не приостанавливаем
+                recheck = analyze_prompt(req["prompt"])
+                if recheck["suspect"]:
+                    self.db.suspend_request(
+                        rid,
+                        "Подозрение на prompt-инъекцию (проверка перед "
+                        "повторной отправкой). Требуется решение администратора.",
+                        recheck["score"], recheck["reasons"],
+                        recheck["matches"])
+                    self._update_positions()
+                    return True
+
             client = self.client_factory(settings)
             history: Optional[list[dict]] = None
             if req.get("conversation_id"):
@@ -66,8 +85,13 @@ class QueueWorker(threading.Thread):
                 history = history + [{"role": "user", "content": req["prompt"]}]
                 self.db.set_messages(req["id"], json.dumps(
                     history, ensure_ascii=False))
-            result = client.chat(req["prompt"], model=req.get("model"),
-                                 messages=history or None)
+            # замеры: момент реальной отправки в LLM и получения ответа
+            self.db.mark_llm_start(req["id"])
+            try:
+                result = client.chat(req["prompt"], model=req.get("model"),
+                                     messages=history or None)
+            finally:
+                self.db.mark_llm_end(req["id"])
             text = (result.get("text") or "").strip()
             if not text:
                 # пустой ответ LLM — это не результат: заявка вернётся

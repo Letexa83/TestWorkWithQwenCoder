@@ -32,12 +32,18 @@ CREATE TABLE IF NOT EXISTS requests (
     error          TEXT,
     response       TEXT,                   -- ответ LLM (целиком, без усечения)
     created_at     TEXT NOT NULL,
-    started_at     TEXT,
-    finished_at    TEXT,
+    started_at     TEXT,                    -- заявка взята из очереди worker'ом
+    llm_started_at TEXT,                    -- запрос реально ушёл в LLM
+    llm_finished_at TEXT,                   -- ответ LLM получен
+    finished_at    TEXT,                    -- обработка завершена (done/failed)
     tokens_prompt  INTEGER,
     tokens_completion INTEGER,
     tokens_total   INTEGER,
-    seq            INTEGER                  -- монотонный порядок (надежнее времени)
+    seq            INTEGER,                 -- монотонный порядок (надежнее времени)
+    injection_score   INTEGER NOT NULL DEFAULT 0,
+    injection_reasons TEXT,                 -- JSON: почему детектор заподозрил инъекцию
+    injection_matches TEXT,                -- JSON: какие фрагменты сработали
+    suspended_at      TEXT                  -- когда приостановлен на проверку
 );
 
 CREATE TABLE IF NOT EXISTS conversations (
@@ -61,11 +67,17 @@ CREATE TABLE IF NOT EXISTS archived_requests (
     response       TEXT,
     created_at     TEXT,
     started_at     TEXT,
+    llm_started_at TEXT,
+    llm_finished_at TEXT,
     finished_at    TEXT,
     tokens_prompt  INTEGER,
     tokens_completion INTEGER,
     tokens_total   INTEGER,
     messages       TEXT,
+    injection_score   INTEGER,
+    injection_reasons TEXT,
+    injection_matches TEXT,
+    suspended_at      TEXT,
     archived_at    TEXT NOT NULL,
     archive_file   TEXT NOT NULL          -- JSON-файл архива, где лежит запись
 );
@@ -121,6 +133,23 @@ class DB:
                  if self.has_table("archived_requests") else set())
         if acols and "prompt_full" not in acols:
             self.execute("ALTER TABLE archived_requests ADD COLUMN prompt_full TEXT")
+        # замеры времени (очередь / LLM / всего) для старых БД
+        for cn in ("llm_started_at", "llm_finished_at"):
+            if cn not in cols:
+                self.execute(f"ALTER TABLE requests ADD COLUMN {cn} TEXT")
+            if acols and cn not in acols:
+                self.execute(
+                    f"ALTER TABLE archived_requests ADD COLUMN {cn} TEXT")
+        # детекция prompt-инъекций
+        inj_cols = {"injection_score": "INTEGER NOT NULL DEFAULT 0",
+                    "injection_reasons": "TEXT", "injection_matches": "TEXT",
+                    "suspended_at": "TEXT"}
+        for cn, decl in inj_cols.items():
+            if cn not in cols:
+                self.execute(f"ALTER TABLE requests ADD COLUMN {cn} {decl}")
+            if acols and cn not in acols:
+                self.execute(
+                    f"ALTER TABLE archived_requests ADD COLUMN {cn} {decl}")
 
     def mark_orphan_failed(self) -> int:
         """До старта worker'а: processing-заявки без исполнителя — сироты
@@ -200,24 +229,35 @@ class DB:
     # --------------------------------------------------------------- requests
     def add_request(self, rid: str, token_id: str, prompt: str,
                     model: Optional[str],
-                    conversation_id: Optional[str] = None) -> int:
-        """Добавить заявку в очередь. Возвращает её номер в очереди.
+                    conversation_id: Optional[str] = None,
+                    injection: Optional[dict[str, Any]] = None) -> tuple[str, int]:
+        """Добавить заявку. Возвращает (status, queue_position).
 
-        Номер проставляется СРАЗУ при добавлении (иначе новый запрос
-        показывается с прочерком до первого шага worker'а). Нумерация:
-        processing-заявка = 0, queued = 1..N по порядку очереди.
+        Если передан результат детекции инъекций с suspect=True — заявка
+        получает статус 'suspended' (НЕ уходит в LLM до решения админа),
+        иначе 'queued' с мгновенным номером в очереди.
         """
+        import json as _json
         seq = self.one("SELECT COALESCE(MAX(seq),0)+1 s FROM requests")["s"]
+        inj = injection or {}
+        suspect = bool(inj.get("suspect"))
+        status = "suspended" if suspect else "queued"
         self.execute(
             "INSERT INTO requests(id, token_id, conversation_id, prompt, "
-            "prompt_full, model, status, created_at, seq) "
-            "VALUES(?,?,?,?,?,?,?,?,?)",
+            "prompt_full, model, status, created_at, seq, injection_score, "
+            "injection_reasons, injection_matches, suspended_at) "
+            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (rid, token_id, conversation_id, prompt, prompt, model,
-             "queued", now_iso(), seq),
+             status, now_iso(), seq,
+             int(inj.get("score", 0)),
+             _json.dumps(inj.get("reasons", []), ensure_ascii=False),
+             _json.dumps(inj.get("matches", []), ensure_ascii=False),
+             now_iso() if suspect else None),
         )
         self.refresh_positions()
         row = self.one("SELECT position FROM requests WHERE id=?", (rid,))
-        return int(row["position"]) if row and row["position"] is not None else 0
+        pos = int(row["position"]) if row and row["position"] is not None else 0
+        return status, (0 if suspect else pos)
 
     def refresh_positions(self) -> None:
         """Пересчитать номера очереди для всех queued-заявок.
@@ -290,6 +330,124 @@ class DB:
             "WHERE id=?", (now_iso(), rid),
         )
 
+    # ------------------------------------------------------- timing / inject
+    def mark_llm_start(self, rid: str) -> None:
+        """Запрос реально уходит в LLM — фиксируем момент."""
+        self.execute("UPDATE requests SET llm_started_at=? WHERE id=?",
+                     (now_iso(), rid))
+
+    def mark_llm_end(self, rid: str) -> None:
+        """Ответ LLM получен — фиксируем момент (до сохранения результата)."""
+        self.execute("UPDATE requests SET llm_finished_at=? WHERE id=?",
+                     (now_iso(), rid))
+
+    @staticmethod
+    def _parse_dt(val: Optional[str]):
+        if not val:
+            return None
+        try:
+            return datetime.fromisoformat(val)
+        except Exception:
+            return None
+
+    @classmethod
+    def timings(cls, req: dict[str, Any]) -> dict[str, Any]:
+        """Замеры по заявке (сек): очередь, обработка LLM, всего.
+
+        queue_seconds   = created_at -> llm_started_at (или -> finished_at,
+                        если до LLM не дошло);
+        llm_seconds     = llm_started_at -> llm_finished_at (чистое время
+                        ответа модели; для старых записей — started->finished);
+        total_seconds   = created_at -> finished_at.
+        Плюс формат 'Xм Yс' для UI/API.
+        """
+        created = cls._parse_dt(req.get("created_at"))
+        started = cls._parse_dt(req.get("started_at"))
+        llm_s = cls._parse_dt(req.get("llm_started_at")) or started
+        llm_e = cls._parse_dt(req.get("llm_finished_at"))
+        finished = cls._parse_dt(req.get("finished_at"))
+        now = datetime.now(timezone.utc)
+        if created and created.tzinfo is None:
+            created = created.replace(tzinfo=timezone.utc)
+        def _diff(a, b):
+            if a and b:
+                return round(max((b - a).total_seconds(), 0.0), 2)
+            return None
+        q_end = llm_s or finished or now
+        llm_end = llm_e or (finished if llm_s else None)
+        t_queue = _diff(created, q_end)
+        t_llm = _diff(llm_s, llm_end)
+        t_total = _diff(created, finished) if finished else _diff(created, now)
+        out = {
+            "queue_seconds": t_queue,
+            "llm_seconds": t_llm,
+            "total_seconds": t_total,
+            "queue_time_hms": cls._hms(t_queue),
+            "llm_time_hms": cls._hms(t_llm),
+            "total_time_hms": cls._hms(t_total),
+        }
+        return out
+
+    @staticmethod
+    def _hms(seconds: Optional[float]) -> Optional[str]:
+        if seconds is None:
+            return None
+        s = int(round(seconds))
+        m, s = divmod(s, 60)
+        h, m = divmod(m, 60)
+        if h:
+            return f"{h}ч {m}м {s}с"
+        if m:
+            return f"{m}м {s}с"
+        return f"{s}с"
+
+    def set_injection(self, rid: str, score: int, reasons: list[str],
+                      matches: list[dict[str, Any]]) -> None:
+        import json as _json
+        self.execute(
+            "UPDATE requests SET injection_score=?, injection_reasons=?, "
+            "injection_matches=? WHERE id=?",
+            (score, _json.dumps(reasons, ensure_ascii=False),
+             _json.dumps(matches, ensure_ascii=False), rid))
+
+    def suspend_request(self, rid: str, error: str,
+                        score: int, reasons: list[str],
+                        matches: list[dict[str, Any]]) -> None:
+        """Приостановить заявку на проверку админом (не уходит в LLM)."""
+        import json as _json
+        self.execute(
+            "UPDATE requests SET status='suspended', error=?, position=NULL, "
+            "injection_score=?, injection_reasons=?, injection_matches=?, "
+            "suspended_at=? WHERE id=?",
+            (error, score, _json.dumps(reasons, ensure_ascii=False),
+             _json.dumps(matches, ensure_ascii=False), now_iso(), rid))
+        self.refresh_positions()
+
+    def release_suspended(self, rid: str) -> bool:
+        """Админ опроверг инъекцию: заявка возвращается в конец очереди."""
+        seq = self.one("SELECT COALESCE(MAX(seq),0)+1 s FROM requests")["s"]
+        cur = self.execute(
+            "UPDATE requests SET status='queued', seq=?, error=NULL, "
+            "suspended_at=NULL WHERE id=? AND status='suspended'",
+            (seq, rid))
+        self.refresh_positions()
+        return cur.rowcount > 0
+
+    def confirm_injection(self, rid: str, note: str = "") -> bool:
+        """Админ подтвердил инъекцию: заявка отклоняется без отправки в LLM."""
+        ts = now_iso()
+        req = self.get_request(rid)
+        base = (req or {}).get("error") or "Подозрение на prompt-инъекцию"
+        err = f"Prompt-инъекция подтверждена администратором. {base}"
+        if note:
+            err += f" Комментарий: {note}"
+        cur = self.execute(
+            "UPDATE requests SET status='failed', error=?, finished_at=?, "
+            "position=NULL WHERE id=? AND status='suspended'",
+            (err, ts, rid))
+        self.refresh_positions()
+        return cur.rowcount > 0
+
     def set_messages(self, rid: str, messages_json: str) -> None:
         """Сохранить фактические сообщения, отправленные в LLM (для деталей)."""
         self.execute("UPDATE requests SET messages=? WHERE id=?",
@@ -315,8 +473,8 @@ class DB:
         """
         seq = self.one("SELECT COALESCE(MAX(seq),0)+1 s FROM requests")["s"]
         self.execute(
-            "UPDATE requests SET status='queued', attempts=?, error=?, seq=? "
-            "WHERE id=?",
+            "UPDATE requests SET status='queued', attempts=?, error=?, seq=?, "
+            "llm_started_at=NULL, llm_finished_at=NULL WHERE id=?",
             (attempts, error, seq, rid),
         )
         self.refresh_positions()  # очередь изменилась -> пересчёт номеров
@@ -331,7 +489,7 @@ class DB:
 
     def stats(self) -> dict[str, Any]:
         out: dict[str, Any] = {}
-        for st in ("queued", "processing", "done", "failed"):
+        for st in ("queued", "processing", "done", "failed", "suspended"):
             out[st] = self.one(
                 "SELECT COUNT(*) c FROM requests WHERE status=?", (st,)
             )["c"]
@@ -363,7 +521,9 @@ class DB:
         rows = self.query(
             "SELECT r.id, r.token_id, r.conversation_id, t.name AS token_name, r.model, r.status, "
             "r.position, r.attempts, r.error, r.created_at, r.started_at, "
-            "r.finished_at, r.tokens_prompt, r.tokens_completion, r.tokens_total, "
+            "r.finished_at, r.llm_started_at, r.llm_finished_at, "
+            "r.injection_score, "
+            "r.tokens_prompt, r.tokens_completion, r.tokens_total, "
             "SUBSTR(r.prompt,1,200) AS prompt_preview, "
             "LENGTH(r.response) AS response_len "
             f"FROM requests r LEFT JOIN tokens t ON t.id=r.token_id {wsql} "
@@ -471,8 +631,11 @@ class DB:
             row["prompt_full"] = row.get("prompt_full") or row.get("prompt")
             cols = ["id", "token_id", "conversation_id", "prompt", "prompt_full", "model",
                     "status", "attempts", "error", "response", "created_at",
-                    "started_at", "finished_at", "tokens_prompt",
-                    "tokens_completion", "tokens_total", "messages"]
+                    "started_at", "llm_started_at", "llm_finished_at",
+                    "finished_at", "tokens_prompt",
+                    "tokens_completion", "tokens_total", "messages",
+                    "injection_score", "injection_reasons",
+                    "injection_matches", "suspended_at"]
             vals = [row.get(cn) for cn in cols]
             c.execute(
                 "INSERT OR REPLACE INTO archived_requests(" +
@@ -526,8 +689,11 @@ class DB:
         restored: list[dict[str, Any]] = []
         cols = ["id", "token_id", "conversation_id", "prompt", "prompt_full",
                 "model", "status", "attempts", "error", "response", "created_at",
-                "started_at", "finished_at", "tokens_prompt",
-                "tokens_completion", "tokens_total", "messages"]
+                "started_at", "llm_started_at", "llm_finished_at",
+                "finished_at", "tokens_prompt",
+                "tokens_completion", "tokens_total", "messages",
+                "injection_score", "injection_reasons",
+                "injection_matches", "suspended_at"]
         with self.tx() as c:
             for rid in rids:
                 r = c.execute("SELECT * FROM archived_requests WHERE id=?",
@@ -626,7 +792,8 @@ class DB:
     def conversation_requests(self, cid: str) -> list[dict[str, Any]]:
         return self.query(
             "SELECT id, prompt, response, status, error, attempts, created_at, "
-            "started_at, finished_at, tokens_prompt, tokens_completion, "
+            "started_at, llm_started_at, llm_finished_at, "
+            "finished_at, tokens_prompt, tokens_completion, "
             "tokens_total FROM requests WHERE conversation_id=? "
             "ORDER BY created_at ASC, rowid ASC",
             (cid,),

@@ -161,13 +161,30 @@ def create_app(data_dir: Optional[Path] = None,
             if not conv or conv["token_id"] != tok["id"]:
                 raise HTTPException(404, "Диалог не найден")
         rid = new_id()
-        pos = state.db.add_request(rid, tok["id"], q.prompt, q.model,
-                                   conversation_id=q.conversation_id)
-        if q.conversation_id:
+        # детекция prompt-инъекций: подозрительный промпт НЕ уходит в LLM,
+        # заявка получает статус 'suspended' до решения администратора
+        injection = None
+        if state.settings.injection_check:
+            from .prompt_guard import analyze_prompt
+            injection = analyze_prompt(q.prompt)
+        status, pos = state.db.add_request(
+            rid, tok["id"], q.prompt, q.model,
+            conversation_id=q.conversation_id, injection=injection)
+        if q.conversation_id and status == "queued":
             state.db.touch_conversation(q.conversation_id)
-        return {"request_id": rid, "status": "queued",
-                "queue_position": pos,
-                "conversation_id": q.conversation_id}
+        out = {"request_id": rid, "status": status,
+               "queue_position": pos if status == "queued" else None,
+               "conversation_id": q.conversation_id}
+        if status == "suspended":
+            out["warning"] = ("Запрос приостановлен: автоматическая проверка "
+                              "усмотрела признаки prompt-инъекции. Ожидает "
+                              "подтверждения/опровержения администратором.")
+            out["injection"] = {
+                "score": injection["score"],
+                "reasons": injection["reasons"],
+                "matches": [m["rule"] for m in injection["matches"]],
+            }
+        return out
 
     # ------------------------------------------------- conversations (диалоги)
     @app.post("/api/conversations", status_code=201)
@@ -227,6 +244,12 @@ def create_app(data_dir: Optional[Path] = None,
         if req["status"] in ("done", "failed"):
             return {"request_id": rid, "status": req["status"],
                     "queue_position": None}
+        if req["status"] == "suspended":
+            return {"request_id": rid, "status": "suspended",
+                    "queue_position": None,
+                    "detail": ("Запрос приостановлен автоматической проверкой "
+                               "на prompt-инъекцию; ожидает решения "
+                               "администратора (подтвердить/опровергнуть).")}
         pos = req.get("position")  # пересчитывается при любом изменении очереди
         if pos is None and req["status"] != "processing":
             snap = state.db.queue_snapshot()
@@ -246,14 +269,20 @@ def create_app(data_dir: Optional[Path] = None,
             "finished_at": req["finished_at"],
             "attempts": req["attempts"],
         }
-        # диагностика: сколько длилась обработка (сек) и объём контекста LLM
-        try:
-            if req.get("started_at") and req.get("finished_at"):
-                t0 = datetime.fromisoformat(req["started_at"])
-                t1 = datetime.fromisoformat(req["finished_at"])
-                out["processing_seconds"] = round((t1 - t0).total_seconds(), 2)
-        except Exception:
-            pass
+        # диагностика времени: очередь / ответ LLM / всего (сек + 'Xм Yс')
+        tm = state.db.timings(req)
+        out.update(tm)
+        if tm.get("llm_seconds") is not None:
+            out["processing_seconds"] = tm["llm_seconds"]  # обратная совместимость
+        if req["status"] == "suspended":
+            import json as _json
+            out["injection"] = {
+                "score": req.get("injection_score", 0),
+                "reasons": _json.loads(req.get("injection_reasons") or "[]"),
+                "matches": _json.loads(req.get("injection_matches") or "[]"),
+                "suspended_at": req.get("suspended_at"),
+            }
+            out["detail"] = req.get("error")
         if req["status"] == "done":
             resp = req["response"] or ""
             out["response"] = resp
@@ -405,6 +434,10 @@ def create_app(data_dir: Optional[Path] = None,
             r.pop("response_len", None)
             if r["id"] == cur:
                 r["in_worker"] = True
+            tm = state.db.timings(r)
+            r["queue_time_hms"] = tm["queue_time_hms"]
+            r["llm_time_hms"] = tm["llm_time_hms"]
+            r["total_time_hms"] = tm["total_time_hms"]
         return {"total": total, "items": rows}
 
     @app.get("/api/admin/requests/{rid}")
@@ -428,7 +461,43 @@ def create_app(data_dir: Optional[Path] = None,
             req["prompt"] = req["prompt_full"]
         req.pop("prompt_full", None)
         req.pop("messages", None)
+        # замеры времени: очередь / ответ LLM / всего
+        req["timings"] = state.db.timings(req)
+        import json as _json2
+        try:
+            req["injection_reasons"] = _json2.loads(
+                req.get("injection_reasons") or "[]")
+            req["injection_matches"] = _json2.loads(
+                req.get("injection_matches") or "[]")
+        except Exception:
+            req["injection_reasons"] = []
+            req["injection_matches"] = []
         return req
+
+    # ------------------------------------------- prompt-injection decisions
+    @app.post("/api/admin/requests/{rid}/release")
+    def release_injection(rid: str, _: dict = Depends(require_admin)):
+        """Админ опроверг инъекцию: заявка возвращается в конец очереди."""
+        req = state.db.get_request(rid)
+        if not req:
+            raise HTTPException(404, "Запрос не найден (возможно, в архиве)")
+        if req["status"] != "suspended":
+            raise HTTPException(400, f"Заявка не приостановлена (статус: {req['status']})")
+        state.db.release_suspended(rid)
+        return {"released": rid, "status": "queued"}
+
+    @app.post("/api/admin/requests/{rid}/confirm-injection")
+    def confirm_injection(rid: str, body: dict | None = None,
+                          _: dict = Depends(require_admin)):
+        """Админ подтвердил prompt-инъекцию: заявка отклонена без LLM."""
+        req = state.db.get_request(rid)
+        if not req:
+            raise HTTPException(404, "Запрос не найден (возможно, в архиве)")
+        if req["status"] != "suspended":
+            raise HTTPException(400, f"Заявка не приостановлена (статус: {req['status']})")
+        note = (body or {}).get("note", "")
+        state.db.confirm_injection(rid, note)
+        return {"confirmed": rid, "status": "failed"}
 
     # ------------------------------------------------------------- archive
     @app.post("/api/admin/archive")
