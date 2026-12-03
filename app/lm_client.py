@@ -115,3 +115,27 @@ class LMStudioClient:
                 return client.get(url, headers=self._headers()).status_code == 200
         except httpx.HTTPError:
             return False
+
+    def list_models(self) -> tuple[bool, list[dict[str, Any]]]:
+        """Получить список доступных моделей из LM Studio.
+        
+        Возвращает (успех, список_моделей).
+        При ошибке соединения возвращает (False, []).
+        """
+        url = self.profile.base_url.rstrip("/") + "/models"
+        try:
+            with httpx.Client(timeout=10) as client:
+                r = client.get(url, headers=self._headers())
+                if r.status_code != 200:
+                    return False, []
+                data = r.json()
+                models = []
+                for m in data.get("data", []):
+                    models.append({
+                        "id": m.get("id", ""),
+                        "object": m.get("object", "model"),
+                        "owned_by": m.get("owned_by", ""),
+                    })
+                return True, models
+        except httpx.HTTPError:
+            return False, []

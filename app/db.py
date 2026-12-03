@@ -82,13 +82,28 @@ CREATE TABLE IF NOT EXISTS archived_requests (
     archive_batch  TEXT                    -- идентификатор партии архивации
 );
 
+-- Детальные данные архивированных заявок (отдельная таблица вместо JSON)
+CREATE TABLE IF NOT EXISTS archived_request_details (
+    id               TEXT PRIMARY KEY,     -- тот же ID заявки
+    messages_json    TEXT,                 -- фактические сообщения LLM (JSON)
+    injection_reasons TEXT,                -- причины детекции инъекций (JSON)
+    injection_matches TEXT,                -- сработавшие правила (JSON)
+    error_detail     TEXT,                 -- детальная ошибка
+    response_detail  TEXT,                 -- полный ответ LLM
+    metadata_json    TEXT                  -- дополнительные метаданные (JSON)
+);
+
 -- Партии архивации (вместо JSON-файлов на диске)
 CREATE TABLE IF NOT EXISTS archive_batches (
     batch_id     TEXT PRIMARY KEY,
     created_at   TEXT NOT NULL,
     count        INTEGER NOT NULL,
-    payload      TEXT NOT NULL             -- полный снимок заявок в формате JSON
+    payload      TEXT                     -- полный снимок заявок в формате JSON
 );
+
+-- Индексы для архивных таблиц
+CREATE INDEX IF NOT EXISTS ix_arch_batch ON archived_requests(archive_batch);
+CREATE INDEX IF NOT EXISTS ix_arch_details_id ON archived_request_details(id);
 
 -- Служебные ключ-значения (состояние шлюза: пауза и т.п.)
 CREATE TABLE IF NOT EXISTS gateway_state (
@@ -143,15 +158,40 @@ class DB:
             self.execute("ALTER TABLE requests ADD COLUMN seq INTEGER")
             self.execute(
                 "UPDATE requests SET seq = rowid WHERE seq IS NULL")
+        
         acols = ({r["name"] for r in self.query("PRAGMA table_info(archived_requests)")}
                  if self.has_table("archived_requests") else set())
         if acols and "prompt_full" not in acols:
             self.execute("ALTER TABLE archived_requests ADD COLUMN prompt_full TEXT")
+        
         # миграция «архив в JSON-файлах» -> «архив в БД»:
         # добавляем archive_batch и импортируем старые файлы из <db>/archive/
         if acols and "archive_batch" not in acols:
             self.execute(
                 "ALTER TABLE archived_requests ADD COLUMN archive_batch TEXT")
+        
+        # удаляем legacy-колонку archive_file (NOT NULL constraint causes errors)
+        if acols and "archive_file" in acols:
+            try:
+                # создаём временную таблицу без archive_file
+                self.execute("""
+                    CREATE TABLE archived_requests_new AS
+                    SELECT * FROM archived_requests LIMIT 0
+                """)
+                cols_new = {r["name"] for r in self.query(
+                    "PRAGMA table_info(archived_requests_new)")}
+                src_cols = [c for c in acols if c != "archive_file"]
+                col_list = ", ".join(src_cols)
+                self.execute(f"""
+                    INSERT INTO archived_requests_new({col_list})
+                    SELECT {col_list} FROM archived_requests
+                """)
+                self.execute("DROP TABLE archived_requests")
+                self.execute(
+                    "ALTER TABLE archived_requests_new RENAME TO archived_requests")
+            except Exception:
+                pass  # если не удалось — игнорируем
+        
         self._import_legacy_archive_files()
         # замеры времени (очередь / LLM / всего) для старых БД
         for cn in ("llm_started_at", "llm_finished_at"):
@@ -288,16 +328,35 @@ class DB:
         заявки, старт обработки, завершение, ошибка, requeue. Если
         активный (processing) запрос меняется — позиции оставшихся
         пересчитываются заново.
+        
+        Номера: processing=NULL (вне очереди), queued=1,2,3... (1-based).
         """
         snap = self.queue_snapshot()  # processing первым, затем queued по seq
+
+        # Получаем статусы всех заявок в снимке
+        status_map: dict[str, str] = {}
+        for rid in snap:
+            row = self.one("SELECT status FROM requests WHERE id=?", (rid,))
+            if row:
+                status_map[rid] = row["status"]
+
+        # Считаем queued-элементы перед каждой позицией
+        queued_count_before = 0
         for idx, rid in enumerate(snap):
-            pos = idx if idx > 0 else None  # processing — вне очереди
-            self.execute(
-                "UPDATE requests SET position=? WHERE id=? AND status='queued'",
-                (pos, rid))
-        # страховка: у processing позиция всегда NULL
-        self.execute(
-            "UPDATE requests SET position=NULL WHERE status='processing'")
+            status = status_map.get(rid)
+            if not status:
+                continue
+            if status == "processing":
+                pass  # будет установлен NULL ниже
+            else:
+                pos = queued_count_before + 1
+                self.execute(
+                    "UPDATE requests SET position=? WHERE id=? AND status='queued'",
+                    (pos, rid))
+                queued_count_before += 1
+
+        # Страховка: у processing позиция всегда NULL
+        self.execute("UPDATE requests SET position=NULL WHERE status='processing'")
 
     def get_request(self, rid: str) -> Optional[dict[str, Any]]:
         return self.one("SELECT * FROM requests WHERE id=?", (rid,))
@@ -518,6 +577,67 @@ class DB:
         )
         self.refresh_positions()  # заявка ушла из очереди -> сдвиг номеров
 
+    def cancel_request(self, rid: str) -> bool:
+        """Отменить заявку в очереди/паузе: статус 'cancelled', ответ админу."""
+        ts = now_iso()
+        cur = self.execute(
+            "UPDATE requests SET status='cancelled', error='Отменен администратором', "
+            "finished_at=?, position=NULL WHERE id=? AND status IN ('queued', 'suspended')",
+            (ts, rid),
+        )
+        if cur.rowcount:
+            self.refresh_positions()
+        return cur.rowcount > 0
+
+    def delete_from_queue(self, rids: list[str]) -> int:
+        """Удалить заявки из очереди (только queued/suspended статусы).
+        
+        Возвращает количество удалённых заявок.
+        """
+        cur = self.execute(
+            "DELETE FROM requests WHERE id IN (" +
+            ",".join(["?"] * len(rids)) + ") AND status IN ('queued', 'suspended')",
+            rids,
+        )
+        if cur.rowcount:
+            self.refresh_positions()  # очередь изменилась -> пересчёт номеров
+        return cur.rowcount
+
+    def delete_from_queue_batch(self, rids: list[str]) -> tuple[list[dict], int]:
+        """Удалить заявки из очереди с возвратом удалённых данных.
+        
+        Возвращает (список удалённых заявок, количество).
+        """
+        import json as _json
+        deleted: list[dict] = []
+        if not rids:
+            return deleted, 0
+        
+        # сначала получаем данные
+        for rid in rids:
+            row = self.get_request(rid)
+            if row and row["status"] in ("queued", "suspended"):
+                deleted.append(row)
+        
+        count = len(deleted)
+        if count:
+            with self.tx() as c:
+                # удаляем из основной таблицы
+                for d in deleted:
+                    c.execute("DELETE FROM requests WHERE id=?", (d["id"],))
+                # чистим диалоги без сообщений
+                conv_ids = {d.get("conversation_id") for d in deleted
+                           if d.get("conversation_id")}
+                for cid in conv_ids:
+                    left = c.execute(
+                        "SELECT COUNT(*) AS cc FROM requests WHERE conversation_id=?",
+                        (cid,)).fetchone()
+                    if left and left[0] == 0:
+                        c.execute("DELETE FROM conversations WHERE id=?", (cid,))
+            self.refresh_positions()
+        
+        return deleted, count
+
     # ------------------------------------------------------ пауза шлюза
     def set_paused(self, paused: bool) -> None:
         """Состояние паузы хранится в БД — переживает рестарт сервиса."""
@@ -544,7 +664,7 @@ class DB:
 
     def stats(self) -> dict[str, Any]:
         out: dict[str, Any] = {}
-        for st in ("queued", "processing", "done", "failed", "suspended"):
+        for st in ("queued", "processing", "done", "failed", "suspended", "cancelled"):
             out[st] = self.one(
                 "SELECT COUNT(*) c FROM requests WHERE status=?", (st,)
             )["c"]
@@ -732,6 +852,7 @@ class DB:
         return moved
 
     def _archive_locked(self, c, rids, ts, batch_id):
+        import json as _json
         moved: list[dict[str, Any]] = []
         for rid in rids:
             cur = c.execute("SELECT * FROM requests WHERE id=?", (rid,))
@@ -743,13 +864,13 @@ class DB:
                 raise ValueError(f"Заявка {rid[:8]} ещё в очереди ({row['status']}), "
                                  f"архивировать можно только done/failed")
             row["prompt_full"] = row.get("prompt_full") or row.get("prompt")
+            
+            # Основные данные — в основную таблицу архива (все колонки nullable)
             cols = ["id", "token_id", "conversation_id", "prompt", "prompt_full", "model",
                     "status", "attempts", "error", "response", "created_at",
                     "started_at", "llm_started_at", "llm_finished_at",
                     "finished_at", "tokens_prompt",
-                    "tokens_completion", "tokens_total", "messages",
-                    "injection_score", "injection_reasons",
-                    "injection_matches", "suspended_at"]
+                    "tokens_completion", "tokens_total", "suspended_at"]
             vals = [row.get(cn) for cn in cols]
             c.execute(
                 "INSERT OR REPLACE INTO archived_requests(" +
@@ -757,6 +878,27 @@ class DB:
                 "VALUES(" + ",".join(["?"] * len(cols)) + ",?,?)",
                 tuple(vals) + (ts, batch_id),
             )
+            
+            # Детальные данные — в отдельную таблицу (все колонки nullable)
+            details_cols = ["id", "messages_json", "injection_reasons",
+                           "injection_matches", "error_detail", "response_detail",
+                           "metadata_json"]
+            details_vals = [
+                rid,
+                row.get("messages"),           # messages -> messages_json
+                row.get("injection_reasons"),  # injection_reasons (JSON-строка)
+                row.get("injection_matches"),  # injection_matches (JSON-строка)
+                row.get("error"),              # error -> error_detail
+                row.get("response"),           # response -> response_detail
+                _json.dumps({"prompt_full": row.get("prompt_full")}, ensure_ascii=False),  # metadata
+            ]
+            c.execute(
+                "INSERT OR REPLACE INTO archived_request_details(" +
+                ",".join(details_cols) + ") VALUES(" +
+                ",".join(["?"] * len(details_cols)) + ")",
+                tuple(details_vals),
+            )
+            
             row["archive_batch"] = batch_id
             c.execute("DELETE FROM requests WHERE id=?", (rid,))
             moved.append(row)
@@ -858,14 +1000,13 @@ class DB:
 
     def restore_requests(self, rids: list[str]) -> list[dict[str, Any]]:
         """Вернуть заявки из архива в основную таблицу."""
+        import json as _json
         restored: list[dict[str, Any]] = []
         cols = ["id", "token_id", "conversation_id", "prompt", "prompt_full",
                 "model", "status", "attempts", "error", "response", "created_at",
                 "started_at", "llm_started_at", "llm_finished_at",
                 "finished_at", "tokens_prompt",
-                "tokens_completion", "tokens_total", "messages",
-                "injection_score", "injection_reasons",
-                "injection_matches", "suspended_at"]
+                "tokens_completion", "tokens_total", "suspended_at"]
         with self.tx() as c:
             for rid in rids:
                 r = c.execute("SELECT * FROM archived_requests WHERE id=?",
@@ -873,10 +1014,34 @@ class DB:
                 row = dict(r) if r else None
                 if not row:
                     continue
-                vals = [row.get(cn) for cn in cols]
+                
+                # восстанавливаем детальные данные из отдельной таблицы
+                details = c.execute(
+                    "SELECT * FROM archived_request_details WHERE id=?",
+                    (rid,)).fetchone()
+                
+                # объединяем основные и детальные данные
+                all_cols = list(cols)
+                all_vals: list = [row.get(cn) for cn in cols]
+                
+                if details:
+                    # добавляем messages и injection-данные из details
+                    extra_cols = ["messages", "injection_score",
+                                 "injection_reasons", "injection_matches"]
+                    extra_vals = [
+                        details.get("messages_json"),  # messages_json -> messages
+                        None,                           # injection_score (не хранится)
+                        details.get("injection_reasons"),
+                        details.get("injection_matches"),
+                    ]
+                    all_cols.extend(extra_cols)
+                    all_vals.extend(extra_vals)
+                    
+                    c.execute("DELETE FROM archived_request_details WHERE id=?", (rid,))
+                
                 c.execute(
-                    "INSERT OR REPLACE INTO requests(" + ",".join(cols) + ") VALUES("
-                    + ",".join(["?"] * len(cols)) + ")", tuple(vals))
+                    "INSERT OR REPLACE INTO requests(" + ",".join(all_cols) + ") VALUES("
+                    + ",".join(["?"] * len(all_cols)) + ")", tuple(all_vals))
                 c.execute("DELETE FROM archived_requests WHERE id=?", (rid,))
                 if row.get("conversation_id"):
                     conv = c.execute("SELECT id FROM conversations WHERE id=?",
@@ -899,6 +1064,8 @@ class DB:
                               (rid,)).fetchone()
                 if not r:
                     continue
+                # удаляем и детальные данные
+                c.execute("DELETE FROM archived_request_details WHERE id=?", (rid,))
                 c.execute("DELETE FROM archived_requests WHERE id=?", (rid,))
                 deleted.append(dict(r))
             # чистим диалоги без сообщений (с учётом удалённых из архива)

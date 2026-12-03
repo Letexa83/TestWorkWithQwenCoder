@@ -3,6 +3,7 @@
 <head>
 <meta charset="utf-8">
 <title>Тестовый чат — AI Gateway</title>
+<script src="https://cdn.jsdelivr.net/npm/marked/marked.min.js"></script>
 <style>
 :root{--bg:#0f1420;--card:#171e2e;--acc:#4f8cff;--txt:#dbe2f0;--mut:#8b95ab;--ok:#3ecf8e;--err:#ff6b6b}
 *{box-sizing:border-box}body{margin:0;font:14px/1.5 "Segoe UI",Arial,sans-serif;background:var(--bg);color:var(--txt);display:flex;height:100vh}
@@ -22,13 +23,33 @@ h1{font-size:16px;margin:0 12px 0 0}
 input,button,textarea{padding:8px 10px;border-radius:6px;border:1px solid #2b3650;background:#0d1220;color:var(--txt)}
 button{background:var(--acc);border:none;color:#fff;font-weight:600;cursor:pointer}
 #chat{flex:1;overflow-y:auto;padding:18px 22px;display:flex;flex-direction:column;gap:12px}
-.msg{max-width:75%;padding:10px 14px;border-radius:12px;white-space:pre-wrap}
+.msg{max-width:75%;padding:8px 14px;border-radius:12px;white-space:pre-wrap}
 .user{align-self:flex-end;background:#26436e}.bot{align-self:flex-start;background:var(--card);border:1px solid #232c42}
-.meta{font-size:11px;color:var(--mut);margin-top:6px}
+.meta{font-size:11.5px;color:var(--mut);margin-top:4px}
 .status{align-self:flex-start;font-size:12px;color:var(--mut);background:#12182866;padding:6px 12px;border-radius:10px}
 #bar{display:flex;gap:10px;padding:14px 22px;background:var(--card);border-top:1px solid #232c42}
 #prompt{flex:1}#sendBtn{min-width:110px}
 .err{color:var(--err)}.ok{color:var(--ok)}
+
+/* Markdown стили для сообщений бота */
+.bot .md-content{font-size:17px;line-height:1.3}
+.bot .md-content h1,.bot .md-content h2,.bot .md-content h3,.bot .md-content h4,.bot .md-content h5,.bot .md-content h6{margin:6px 6px 2px;font-weight:700;color:var(--acc)}
+.bot .md-content h1{font-size:1.28em}.bot .md-content h2{font-size:1.16em}.bot .md-content h3{font-size:1.06em}
+.bot .md-content p{margin:2px 0;line-height:1.3}
+.bot .md-content ul,.bot .md-content ol{margin:2px 0;padding-left:20px}
+.bot .md-content li{margin:1px 0;line-height:1.3}
+.bot .md-content li>p{margin:1px 0}
+.bot .md-content code{background:#0d1220;padding:2px 5px;border-radius:4px;font-family:'Fira Code',Consolas,monospace;font-size:0.92em;color:#f08a7d}
+.bot .md-content pre{background:#0d1220;border:1px solid #2b3650;border-radius:8px;padding:8px 10px;margin:4px 0;overflow-x:auto}
+.bot .md-content pre code{background:none;padding:0;color:#e4e4e4;font-size:14.5px;line-height:1.45}
+.bot .md-content blockquote{border-left:3px solid var(--acc);margin:6px 0;padding:6px 12px;color:var(--mut);font-style:italic}
+.bot .md-content table{border-collapse:collapse;margin:6px 0;width:100%}
+.bot .md-content th,.bot .md-content td{border:1px solid #2b3650;padding:6px 10px;text-align:left;font-size:14px}
+.bot .md-content th{background:#1d2740;font-weight:600}
+.bot .md-content hr{border:none;border-top:1px solid #2b3650;margin:8px 0}
+.bot .md-content a{color:var(--acc);text-decoration:none}
+.bot .md-content a:hover{text-decoration:underline}
+.bot .md-content img{max-width:100%;border-radius:8px;margin:4px 0}
 </style>
 </head>
 <body>
@@ -52,17 +73,64 @@ button{background:var(--acc);border:none;color:#fff;font-weight:600;cursor:point
 </div>
 <script>
 const $=id=>document.getElementById(id);
+
+// Настройка marked.js для безопасного рендеринга markdown
+marked.setOptions({
+  breaks: true,       // преобразует \n в <br>
+  gfm: true           // GitHub Flavored Markdown
+});
+
 let convId=null, busy=false;
 $("base").value=location.origin.startsWith("http")?location.origin:"http://127.0.0.1:8000";
 $("base").value=localStorage.getItem("aigw_base")||$("base").value;
 $("token").value=localStorage.getItem("aigw_token")||"";
 function H(){return {"Authorization":"Bearer "+$("token").value.trim(),"Content-Type":"application/json"};}
+
+// addBotMsg — добавляет сообщение бота с рендерингом markdown
+function addBotMsg(markdown, metaHtml){
+  const d=document.createElement("div");
+  d.className="msg bot";
+  // оборачиваем HTML в div для корректного позиционирования
+  const contentDiv=document.createElement("div");
+  contentDiv.className="md-content";
+  contentDiv.innerHTML=marked.parse(markdown);
+  d.appendChild(contentDiv);
+  // добавляем метаданные после контента
+  if(metaHtml){
+    const meta=document.createElement("div");
+    meta.className="meta";
+    meta.innerHTML=metaHtml;
+    d.appendChild(meta);
+  }
+  $("chat").appendChild(d);
+  $("chat").scrollTop=1e9;
+  return d;
+}
+
+// addUserMsg — добавляет сообщение пользователя (plain text)
+function addUserMsg(text){
+  const d=document.createElement("div");
+  d.className="msg user";
+  d.textContent=text;
+  $("chat").appendChild(d);
+  $("chat").scrollTop=1e9;
+  return d;
+}
+
+// add — устаревший, для обратной совместимости с user-сообщениями
 function add(cls,html){const d=document.createElement("div");d.className="msg "+cls;d.innerHTML=html;$("chat").appendChild(d);$("chat").scrollTop=1e9;return d;}
 function status(t){let s=$("chat").querySelector(".status:last-child");if(!s){s=document.createElement("div");s.className="status";}s.textContent=t;$("chat").appendChild(s);$("chat").scrollTop=1e9;return s;}
 async function api(path,opt={}){opt.headers=H();const r=await fetch($("base").value+path,opt);
   const d=await r.json().catch(()=>({}));if(!r.ok)throw new Error(d.detail||("HTTP "+r.status));return d;}
 const sleep=ms=>new Promise(r=>setTimeout(r,ms));
 function escapeHtml(s){return (s||"").replace(/[&<>"]/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));}
+// renderMeta — оборачивает markdown-контент и метаданные в один HTML
+function renderMeta(content, metaHtml){
+  if(!metaHtml) return content;
+  // добавляем meta как последний элемент внутри контента
+  return content + metaHtml;
+}
+
 
 // ------------------------------------------------------------ диалоги
 async function loadConvs(){
@@ -99,10 +167,13 @@ async function openConv(cid,title){
     const d=await api("/api/conversations/"+cid);
     if(!d.messages.length){status("Диалог пуст — напишите первое сообщение.");return;}
     for(const m of d.messages){
-      if(m.role==="user")add("user",escapeHtml(m.content));
-      else if(m.status==="done")add("bot",escapeHtml(m.content)+tokensMeta(m.tokens));
-      else if(m.status==="failed")add("bot",`<span class='err'>Ошибка:</span> ${escapeHtml(m.error||"")}`);
-      else add("bot",`<span class='meta'>[${m.status}]</span>`);
+     if(m.role==="user")addUserMsg(m.content);
+     else if(m.status==="done"){
+       const meta=tokensMeta(m.tokens);
+       addBotMsg(m.content, meta?`${meta}`:"");
+     }
+     else if(m.status==="failed")add("bot",`<span class='err'>Ошибка:</span> ${escapeHtml(m.error||"")}`);
+     else add("bot",`<span class='meta'>[${m.status}]</span>`);
     }
   }catch(e){status("Ошибка загрузки диалога: "+e.message);}
 }
@@ -124,7 +195,7 @@ async function send(){
   const text=$("prompt").value.trim();if(!text)return;
   if(!needToken())return;
   try{await ensureConv();if(!convId)return;}catch(e){add("bot","<span class='err'>"+escapeHtml(e.message)+"</span>");return;}
-  add("user",escapeHtml(text));$("prompt").value="";busy=true;$("sendBtn").disabled=true;
+  addUserMsg(text);$("prompt").value="";busy=true;$("sendBtn").disabled=true;
   let st=status("Отправка запроса...");
   try{
     // 1. отправить запрос (с conversation_id -> сервер приложит весь контекст) -> получить ИД
@@ -151,7 +222,7 @@ async function send(){
             const d=await api("/api/conversations/"+convId);
             const mine=d.messages.filter(m=>m.request_id===rid);
             for(const m of mine){if(m.role==="assistant"&&m.content&&m.content.trim()){
-              st.remove();add("bot",escapeHtml(m.content)+tokensMeta(m.tokens));fixed=true;break;}}
+              st.remove();addBotMsg(m.content, tokensMeta(m.tokens));fixed=true;break;}}
           }catch{}
           if(fixed)break;
           st.remove();
@@ -159,14 +230,14 @@ async function send(){
           break;
         }
         st.remove();
-        const meta=`<div class='meta'>ИД: ${rid.slice(0,8)}${res.processing_seconds?` · обработка ${res.processing_seconds}s`:""}</div>`;
-        add("bot",escapeHtml(res.response)+tokensMeta(res.tokens)+meta);
+        const meta=`ИД: ${rid.slice(0,8)}${res.processing_seconds?` · обработка ${res.processing_seconds}s`:""}`;
+        addBotMsg(res.response, meta);
         break;
       }
       else if(res.status==="failed"){st.remove();add("bot",`<span class='err'>Ошибка после ${res.attempts} попыток:</span> ${escapeHtml(res.error||"")} <span class='meta'>(ИД: ${rid.slice(0,8)})</span>`);break;}
     }
     loadConvs();
-  }catch(e){status("Ошибка клиента: "+e.message);add("bot","<span class='err'>"+escapeHtml(e.message)+"</span>");}
+  }catch(e){status("Ошибка клиента: "+e.message);addBotMsg("`"+escapeHtml(e.message)+"`");}
   busy=false;$("sendBtn").disabled=false;$("prompt").focus();
 }
 

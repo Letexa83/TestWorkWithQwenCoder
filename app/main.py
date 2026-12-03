@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import os
+import time
 import uuid
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
@@ -16,7 +17,7 @@ from .auth import (extract_bearer, generate_token, hash_token)
 from .config import ConfigStore, LMProfile, Settings
 from .db import DB, new_id, now_iso as now_iso_utc
 from .lm_client import LMStudioClient
-from .worker import QueueWorker, default_pause_file
+from .worker import QueueWorker, PAUSE_FILE_ENV, default_pause_file
 
 BASE_DIR = Path(__file__).resolve().parent
 STATIC_DIR = BASE_DIR / "static"
@@ -163,7 +164,7 @@ def create_app(data_dir: Optional[Path] = None,
 
     # ------------------------------------------------------- состояние шлюза
     def _gateway_state() -> dict:
-        """Текущее состояние шлюза (пауза) + сводка очереди."""
+        """Текущее состояние шлюза (пауза) + сводка очереди + информация о моделях."""
         paused = state.db.is_paused()
         if paused and not state.paused_at:
             # пауза могла быть восстановлена из БД/файла после рестарта
@@ -171,6 +172,23 @@ def create_app(data_dir: Optional[Path] = None,
         if not paused:
             state.paused_at = None
         st = state.db.stats()
+        
+        # информация о моделях LM Studio (только при успешном соединении)
+        lm_info = {"models": [], "active_model": "", "connection_ok": False}
+        try:
+            prof = state.settings.active()
+            client = LMStudioClient(prof)
+            ok, models = client.list_models()
+            if ok and models:
+                lm_info["connection_ok"] = True
+                lm_info["models"] = [{"id": m["id"], "owned_by": m.get("owned_by", "")}
+                                      for m in models]
+                # активная модель — из профиля (или первая в списке)
+                active = prof.model or (models[0]["id"] if models else "")
+                lm_info["active_model"] = active
+        except Exception:
+            pass  # при ошибке соединения оставляем connection_ok=False
+        
         return {
             "paused": paused,
             "state": "paused" if paused else "running",
@@ -182,6 +200,7 @@ def create_app(data_dir: Optional[Path] = None,
                                  if state.worker else None,
             "avg_queue_seconds_today": state.db.avg_queue_time_today().get(
                 "avg_queue_seconds", 0),
+            "lm_studio": lm_info,
         }
 
     @app.get("/api/gateway/status")
@@ -195,21 +214,77 @@ def create_app(data_dir: Optional[Path] = None,
     @app.post("/api/admin/pause")
     def gateway_pause(_: dict = Depends(require_admin)):
         """Поставить шлюз на паузу: заявки принимаются только в очередь,
-        отправка в LLM останавливается; активная заявка возвращается в
-        конец очереди (попытка не засчитывается)."""
+        отправка в LLM останавливается; активная заявка сохраняет статус
+        'processing' и продолжает обрабатываться normally.
+        
+        Активные (processing) заявки НЕ возвращаются в очередь — они
+        продолжают обработку. Пауза предотвращает захват НОВЫХ заявок
+        из очереди до LLM.
+        """
         state.db.set_paused(True)
+        # создаём файл-флаг паузы независимо от наличия worker'а
+        pf = os.environ.get(PAUSE_FILE_ENV, "") or default_pause_file(state.data_dir)
+        if pf:
+            try:
+                with open(pf, "w", encoding="utf-8") as f:
+                    f.write(time.strftime("%Y-%m-%dT%H:%M:%S"))
+            except OSError:
+                pass
+        if state.worker:
+            state.worker.set_paused(True)  # дублирует на worker'е (если есть)
         state.paused_at = now_iso_utc()
         if state.worker:
             state.worker.resume_drain()   # мгновенно прерываем ожидание цикла
-        n = state.db.return_processing_to_queue(
-            "Шлюз на паузе: заявка возвращена в очередь")
+        # НЕ вызываем return_processing_to_queue(): активные заявки
+        # сохраняют статус 'processing' и продолжают обработку normally.
+        # Пауза только предотвращает захват НОВЫХ заявок из очереди.
         state.db.refresh_positions()
-        return {**_gateway_state(), "returned_to_queue": n}
+        return _gateway_state()
 
     @app.post("/api/admin/resume")
     def gateway_resume(_: dict = Depends(require_admin)):
-        """Снять шлюз с паузы: очередь снова отправляется в LLM (FIFO)."""
+        """Снять шлюз с паузы: проверить LM Studio, затем возобновить работу.
+        
+        Если LM Studio недоступен — сервис остаётся в состоянии «приостановлено»
+        с причиной «нет соединения с ИИ».
+        """
+        # проверяем доступность LM Studio
+        prof = state.settings.active()
+        client = LMStudioClient(prof)
+        lm_ok = client.health()
+        
+        if not lm_ok:
+            # LM Studio недоступен — оставляем паузу с причиной
+            state.db.set_paused(True)
+            pf = os.environ.get(PAUSE_FILE_ENV, "") or default_pause_file(state.data_dir)
+            if pf:
+                try:
+                    with open(pf, "w", encoding="utf-8") as f:
+                        f.write(time.strftime("%Y-%m-%dT%H:%M:%S"))
+                except OSError:
+                    pass
+            if state.worker:
+                state.worker.set_paused(True)
+            state.paused_at = now_iso_utc()
+            return {
+                "paused": True,
+                "state": "paused",
+                "pause_reason": "no_connection",
+                "lm_studio_reachable": False,
+                "message": "LM Studio недоступен. Сервис приостановлен: нет соединения с ИИ.",
+            }
+        
+        # LM Studio доступен — снимаем паузу
         state.db.set_paused(False)
+        # удаляем файл-флаг паузы независимо от наличия worker'а
+        pf = os.environ.get(PAUSE_FILE_ENV, "") or default_pause_file(state.data_dir)
+        if pf and os.path.exists(pf):
+            try:
+                os.remove(pf)
+            except OSError:
+                pass
+        if state.worker:
+            state.worker.set_paused(False)  # дублирует на worker'е (если есть)
         state.paused_at = None
         if state.worker:
             state.worker.resume_drain()   # сразу подхватить очередь
@@ -314,9 +389,17 @@ def create_app(data_dir: Optional[Path] = None,
         pos = req.get("position")  # пересчитывается при любом изменении очереди
         if pos is None and req["status"] != "processing":
             snap = state.db.queue_snapshot()
-            pos = snap.index(rid) if rid in snap else None
+            idx = snap.index(rid) if rid in snap else -1
+            # Вычисляем позицию как количество queued-элементов перед этим элементом + 1
+            if idx >= 0:
+                pos = 0
+                for i in range(idx):
+                    row = state.db.one("SELECT status FROM requests WHERE id=?", (snap[i],))
+                    if row and row["status"] == "queued":
+                        pos += 1
+                pos += 1  # 1-based позиция
         return {"request_id": rid, "status": req["status"],
-                "queue_position": pos}  # 0 = обрабатывается сейчас
+                "queue_position": pos}
 
     @app.get("/api/query/{rid}")
     def query_result(rid: str, tok: dict = Depends(require_user)):
@@ -558,7 +641,25 @@ def create_app(data_dir: Optional[Path] = None,
         state.db.confirm_injection(rid, note)
         return {"confirmed": rid, "status": "failed"}
 
+    @app.post("/api/admin/queue/delete")
+    def delete_from_queue(body: ArchiveIn, _: dict = Depends(require_admin)):
+        """Удалить заявки из очереди (только queued/suspended статусы)."""
+        deleted, count = state.db.delete_from_queue_batch(body.request_ids)
+        return {"deleted": count, "ids": [d["id"] for d in deleted]}
+
     # ------------------------------------------------------------- archive
+    @app.post("/api/admin/requests/{rid}/cancel")
+    def cancel_request(rid: str, _: dict = Depends(require_admin)):
+        """Отменить заявку в очереди (только queued/suspended статусы)."""
+        req = state.db.get_request(rid)
+        if not req:
+            raise HTTPException(404, "Запрос не найден")
+        if req["status"] not in ("queued", "suspended"):
+            raise HTTPException(400, f"Заявка не может быть отменена (статус: {req['status']})")
+        if state.db.cancel_request(rid):
+            return {"cancelled": rid, "status": "cancelled"}
+        raise HTTPException(400, "Не удалось отменить заявку")
+
     @app.post("/api/admin/archive")
     def archive_requests(body: ArchiveIn, _: dict = Depends(require_admin)):
         pending = [r for r in body.request_ids
@@ -606,7 +707,7 @@ def create_app(data_dir: Optional[Path] = None,
         return {"deleted": len(deleted), "ids": [d["id"] for d in deleted]}
 
     @app.get("/api/stats/avg-queue-time")
-    def avg_queue_time(_: dict = Depends(require_admin)):
+    def avg_queue_time(_: dict = Depends(require_user)):
         """Среднее время ожидания в очереди по запросам за текущий день.
 
         Если за сегодня запросов не было — avg_queue_seconds = 0.

@@ -929,7 +929,7 @@ class TestGatewayPause(unittest.TestCase):
         self.assertEqual(code, 202, body)
         rid = body["request_id"]
         _, pos = self.req("GET", f"/api/query/{rid}/position", headers=self.H)
-        self.assertIsNotNone(pos.get("position"))
+        self.assertIsNotNone(pos.get("queue_position"))
         time.sleep(2.0)   # worker успел бы обработать, если бы не пауза
         _, res = self.req("GET", f"/api/query/{rid}", headers=self.H)
         self.assertEqual(res["status"], "queued", res)

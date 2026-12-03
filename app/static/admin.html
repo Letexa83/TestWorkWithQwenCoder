@@ -20,7 +20,7 @@ table{width:100%;border-collapse:collapse;font-size:13px}th,td{padding:6px 8px;b
 code{background:#0d1220;padding:2px 6px;border-radius:4px;word-break:break-all}
 .msg{margin-top:10px;font-size:13px;white-space:pre-wrap}.msg.ok{color:var(--ok)}.msg.err{color:var(--err)}
 .badge{padding:2px 8px;border-radius:10px;font-size:12px;background:#2b3650}
-.b-queued{background:#3a4a68}.b-processing{background:#7a5a1e}.b-done{background:#1e5c40}.b-failed{background:#7a2630}.b-suspended{background:#6d2f7a}
+.b-queued{background:#3a4a68}.b-processing{background:#7a5a1e}.b-done{background:#1e5c40}.b-failed{background:#7a2630}.b-suspended{background:#6d2f7a}.b-cancelled{background:#4a3a2a}
 .grid2{display:grid;grid-template-columns:1fr 1fr;gap:8px}
 #login input{width:auto;flex:1}#login{display:flex;gap:8px}
 .card.wide{grid-column:1/-1}
@@ -70,6 +70,20 @@ td.mono,code{font-family:Consolas,Menlo,monospace}
     <button class="secondary" onclick="activateProfile()">Сделать активным</button>
     <button class="secondary" onclick="testConn()">Проверить соединение</button>
     <div class="msg" id="setMsg"></div>
+    <!-- Блок отображения моделей LM Studio -->
+    <div id="lmModelsBlock" style="margin-top:12px;padding:10px;background:#0d1220;border-radius:6px;font-size:13px;display:none">
+      <div id="lmConnStatus"></div>
+      <div id="lmActiveModel" style="margin-top:6px"></div>
+      <div id="lmModelsList" style="margin-top:6px"></div>
+    </div>
+  </section>
+
+  <!-- Блок информации о LM Studio (вынесен в отдельную плитку) -->
+  <section class="card"><h2>LM Studio</h2>
+    <div id="lmModelsBlockCard" style="padding:10px;background:#0d1220;border-radius:6px;font-size:13px">
+      <div id="lmConnStatusC"></div>
+      <div id="lmModelsListC" style="margin-top:8px"></div>
+    </div>
   </section>
 
   <section class="card"><h2>Статистика очереди</h2>
@@ -84,6 +98,7 @@ td.mono,code{font-family:Consolas,Menlo,monospace}
           <option value="">все</option><option value="queued">в очереди</option>
           <option value="processing">в работе</option><option value="done">выполнены</option>
           <option value="failed">ошибки</option><option value="suspended">🛡 приостановлены (инъекция)</option>
+          <option value="cancelled">✕ отменены</option>
         </select></div>
       <div><label>Токен клиента</label><select id="fToken" onchange="REQ.page=0;loadRequests()"></select></div>
       <div><label>Дата с</label><input type="date" id="fFrom" onchange="REQ.page=0;loadRequests()"></div>
@@ -98,7 +113,7 @@ td.mono,code{font-family:Consolas,Menlo,monospace}
     </div>
     <div class="tblwrap"><table>
       <thead><tr><th><input type="checkbox" id="ckAll" style="width:auto" onchange="toggleAll(this)"></th>
-        <th>ID</th><th>Клиент</th><th>Статус</th><th>Позиция</th><th>Поп.</th>
+        <th>ID</th><th>Действия</th><th>Клиент</th><th>Статус</th><th>Позиция</th><th>Поп.</th>
         <th>Промпт</th><th>Токены (p/c/всего)</th><th>Очередь</th><th>LLM</th><th>Всего</th>
         <th>Создан</th><th>Завершён</th></tr></thead>
       <tbody id="reqRows"><tr><td colspan="12">Войдите в админ-панель…</td></tr></tbody>
@@ -138,7 +153,6 @@ td.mono,code{font-family:Consolas,Menlo,monospace}
     <div class="pager"><button class="secondary" onclick="archPage(-1)">← Назад</button>
       <span id="archPageInfo"></span>
       <button class="secondary" onclick="archPage(1)">Вперёд →</button></div>
-    <div style="margin-top:8px" id="archFiles"></div>
     <div class="msg" id="archMsg"></div>
   </section>
 </main>
@@ -228,19 +242,53 @@ async function loadStats(){
    <tr><td>Токенов всего</td><td><b>${s.tokens_total}</b> (prompt ${s.tokens_prompt} + completion ${s.tokens_completion})</td></tr></table>`;
 }
 
-// ------------------------------------------------------- пауза шлюза
+// ------------------------------------------------------- пауза шлюза + модели
 async function loadGateway(){
   if(!ADMIN)return;
   let g;try{g=await api("/api/gateway/status");}catch(e){return;}
   const b=$("gwBadge"),btn=$("pauseBtn");btn.disabled=false;
+  
+  // причина паузы: manual / no_connection
+  let pauseReason = "";
+  if(g.paused && g.pause_reason) pauseReason = g.pause_reason;
+  
   if(g.paused){
-    b.innerHTML=`<span style="background:#7a3b00;color:#ffd9a0;padding:3px 10px;border-radius:12px;font-size:13px">⏸ ПАУЗА — заявки только в очередь</span>`;
+    const reasonText = pauseReason==="no_connection" ? " (нет соединения с ИИ)" : "";
+    b.innerHTML=`<span style="background:#7a3b00;color:#ffd9a0;padding:3px 10px;border-radius:12px;font-size:13px">⏸ ПАУЗА${reasonText}</span>`;
     btn.textContent="▶ Снять с паузы";
   }else{
     b.innerHTML=`<span style="background:#123f24;color:#8fe3ad;padding:3px 10px;border-radius:12px;font-size:13px">▶ Работает</span>`;
     btn.textContent="⏸ Пауза";
   }
+  
+  // информация о моделях LM Studio — отображаем в отдельной карточке
+  let connStatus = "", modelsList = "";
+  if(g.lm_studio){
+    const lm = g.lm_studio;
+    connStatus = `<div>🔗 LM Studio: <b style="color:${lm.connection_ok?"var(--ok)":"var(--err)"}">${lm.connection_ok?"✔ подключен":"✘ отключен"}</b></div>`;
+    modelsList = (lm.models||[]).length > 0
+      ? `<ul style="margin:4px 0 0 0;padding:0;font-size:13px;line-height:1.8">${(lm.models||[]).map(m=>{
+          const active = m.id===lm.active_model ? " ★ <span style='color:var(--acc)'>[активна]</span>" : "";
+          return `<li>${esc(m.id)}${active}</li>`;
+        }).join("")}</ul>`
+      : `<div style="margin-top:6px;color:var(--mut)">Нет данных о моделях</div>`;
+  } else {
+    connStatus = "<div>🔗 LM Studio: <b style='color:var(--err)'>✘ данные недоступны</b></div>";
+  }
+  
   b.title=`В очереди: ${g.queue_length}, в работе: ${g.processing}`+(g.paused_at?`, на паузе с ${g.paused_at}`:"");
+  
+  // обновляем блок моделей в отдельной карточке LM Studio
+  const lmCard=$("lmModelsBlockCard");
+  if(lmCard){
+    lmCard.style.display="block";
+    $("lmConnStatusC").innerHTML=connStatus;
+    $("lmModelsListC").innerHTML=modelsList;
+  }
+  
+  // скрываем старый блок в карточке профиля
+  const lmBlock=$("lmModelsBlock");
+  if(lmBlock) lmBlock.style.display="none";
 }
 async function togglePause(){
   const g=await api("/api/gateway/status");
@@ -251,7 +299,7 @@ async function togglePause(){
 // ------------------------------------------------- очередь / таблица запросов
 const REQ={page:0,total:0,sel:new Set()};   // sel — выбранные чекбоксами id (переживают автообновление)
 const ARCH={page:0,total:0,sel:new Set()};
-const ST_RU={queued:"в очереди",processing:"в работе",done:"выполнен",failed:"ошибка",suspended:"🛡 приостановлен"};
+const ST_RU={queued:"в очереди",processing:"в работе",done:"выполнен",failed:"ошибка",suspended:"🛡 приостановлен",cancelled:"✕ отменен"};
 function fmtDur(s){if(s==null)return "—";s=Math.round(+s);const m=Math.floor(s/60),sec=s%60;return m?`${m}м ${sec}с`:`${sec}с`;}
 function esc(x){return String(x??"").replace(/[&<>"]/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));}
 async function fillTokenFilter(){
@@ -286,8 +334,9 @@ async function loadRequests(){
     $("reqRows").innerHTML=d.items.length?d.items.map(r=>`
       <tr class="row" onclick="openReq('${r.id}')">
         <td onclick="event.stopPropagation()"><input type="checkbox" class="ckReq" data-id="${r.id}"
-             ${["queued","processing"].includes(r.status)?"disabled":""}
-             ${REQ.sel.has(r.id)?"checked":""} onchange="onCkReq(this)" style="width:auto"></td>
+              ${["queued","processing"].includes(r.status)?"disabled":""}
+              ${REQ.sel.has(r.id)?"checked":""} onchange="onCkReq(this)" style="width:auto"></td>
+        <td onclick="event.stopPropagation()">${r.status==="queued"||r.status==="suspended"?`<button class='secondary' style='margin:0;padding:2px 6px;font-size:11px' onclick='cancelReq("${r.id}")'>✕ Отменить</button>`:""}</td>
         <td class="mono">${r.id.slice(0,8)}…${r.in_worker?" <span class='badge b-processing'>●</span>":""}</td>
         <td>${esc(r.token_name||"—")}</td>
         <td><span class="badge b-${r.status}">${ST_RU[r.status]||r.status}</span>${r.status==="failed"&&r.error?` <span title="${esc(r.error)}" style="color:var(--err)">⚠</span>`:""}</td>
@@ -378,6 +427,14 @@ async function injDecision(id,action){
     say("reqMsg","✔ "+act.msg);
   }catch(e){alert("Ошибка: "+e.message);}
 }
+async function cancelReq(id){
+  if(!confirm("Отменить заявку в очереди? Статус изменится на 'отменен', ответ: 'Отменен администратором'."))return;
+  try{
+    await api("/api/admin/requests/"+id+"/cancel",{method:"POST"});
+    say("reqMsg","✔ Заявка отменена");
+    REQ.sel.clear();loadRequests();loadStats().catch(()=>{});
+  }catch(e){alert("Ошибка отмены: "+e.message);}
+}
 function copyCtx(){const el=document.getElementById("ctxPre");if(!el)return;navigator.clipboard.writeText(el.textContent).then(()=>alert("Контекст скопирован в буфер"));}
 function closeModal(){$("modal").style.display="none";}
 document.addEventListener("keydown",e=>{if(e.key==="Escape")closeModal();});
@@ -466,7 +523,6 @@ async function loadArchive(){
     const from=ARCH.total?ARCH.page*limit+1:0,to=Math.min(ARCH.page*limit+limit,ARCH.total);
     $("archPageInfo").textContent=`${from}–${to} из ${ARCH.total}`;
     syncSelCount();
-    $("archFiles").innerHTML=(d.batches||[]).length?("Партии архива (в БД): "+d.batches.map(b=>`<a href="/api/admin/archive/batches/${encodeURIComponent(b.batch_id)}" target="_blank"><code>${esc(b.batch_id)}</code> (${b.count})</a>`).join(" ")).replace(/ /g,"&nbsp;"):"";
     say("archMsg","",true);
   }catch(e){say("archMsg","Ошибка загрузки архива: "+e.message,false);}
 }
