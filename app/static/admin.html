@@ -80,22 +80,56 @@ td.mono,code{font-family:Consolas,Menlo,monospace}
           <option value="failed">ошибки</option>
         </select></div>
       <div><label>Токен клиента</label><select id="fToken" onchange="REQ.page=0;loadRequests()"></select></div>
+      <div><label>Дата с</label><input type="date" id="fFrom" onchange="REQ.page=0;loadRequests()"></div>
+      <div><label>Дата по</label><input type="date" id="fTo" onchange="REQ.page=0;loadRequests()"></div>
       <div><label>Показывать по</label>
         <select id="fLimit" onchange="REQ.page=0;loadRequests()">
           <option>25</option><option selected>50</option><option>100</option><option>200</option>
         </select></div>
       <button class="secondary" onclick="loadRequests()">↻ Обновить</button>
+      <button onclick="archiveSelected()">🗄 Архивировать выбранные</button>
     </div>
     <div class="tblwrap"><table>
-      <thead><tr><th>ID</th><th>Клиент</th><th>Статус</th><th>Позиция</th><th>Поп.</th>
+      <thead><tr><th><input type="checkbox" id="ckAll" style="width:auto" onchange="toggleAll(this)"></th>
+        <th>ID</th><th>Клиент</th><th>Статус</th><th>Позиция</th><th>Поп.</th>
         <th>Промпт</th><th>Токены (p/c/всего)</th><th>Создан</th><th>Завершён</th></tr></thead>
-      <tbody id="reqRows"><tr><td colspan="9">Войдите в админ-панель…</td></tr></tbody>
+      <tbody id="reqRows"><tr><td colspan="10">Войдите в админ-панель…</td></tr></tbody>
     </table></div>
     <div class="pager"><button class="secondary" onclick="reqPage(-1)">← Назад</button>
       <span id="reqPageInfo"></span>
       <button class="secondary" onclick="reqPage(1)">Вперёд →</button>
-      <span style="margin-left:auto">Клик по строке — подробности, промпт и ответ LLM</span></div>
+      <span style="margin-left:auto">Чекбокс — выбрать для архивации · клик по строке — подробности</span></div>
     <div class="msg" id="reqMsg"></div>
+  </section>
+
+  <section class="card wide"><h2>Пользователи (анализ запросов и токенов)</h2>
+    <div class="tblwrap"><table>
+      <thead><tr><th>Клиент</th><th>Состояние</th><th>Запросов всего</th><th>Выполнено</th>
+        <th>Ошибок</th><th>prompt / completion / всего токенов</th><th>Первый</th><th>Последний</th><th></th></tr></thead>
+      <tbody id="userRows"><tr><td colspan="9">—</td></tr></tbody>
+    </table></div>
+    <div class="msg" id="userMsg"></div>
+  </section>
+
+  <section class="card wide"><h2>Архив запросов (JSON-файлы)</h2>
+    <div class="filters">
+      <div><label>Клиент</label><select id="aToken" onchange="ARCH.page=0;loadArchive()"></select></div>
+      <div><label>Дата с</label><input type="date" id="aFrom" onchange="ARCH.page=0;loadArchive()"></div>
+      <div><label>Дата по</label><input type="date" id="aTo" onchange="ARCH.page=0;loadArchive()"></div>
+      <button class="secondary" onclick="loadArchive()">↻ Обновить</button>
+      <button onclick="restoreSelected()">♻ Вернуть из архива</button>
+    </div>
+    <div class="tblwrap"><table>
+      <thead><tr><th><input type="checkbox" id="ckAllA" style="width:auto" onchange="toggleAllA(this)"></th>
+        <th>ID</th><th>Клиент</th><th>Статус</th><th>Промпт</th><th>Токены</th>
+        <th>Создан</th><th>В архиве с</th><th>Файл</th></tr></thead>
+      <tbody id="archRows"><tr><td colspan="9">—</td></tr></tbody>
+    </table></div>
+    <div class="pager"><button class="secondary" onclick="archPage(-1)">← Назад</button>
+      <span id="archPageInfo"></span>
+      <button class="secondary" onclick="archPage(1)">Вперёд →</button></div>
+    <div style="margin-top:8px" id="archFiles"></div>
+    <div class="msg" id="archMsg"></div>
   </section>
 </main>
 
@@ -109,7 +143,7 @@ const $=id=>document.getElementById(id);
 function hdr(){return {"Authorization":"Bearer "+ADMIN,"Content-Type":"application/json"};}
 async function api(path,opt={}){opt.headers=hdr();const r=await fetch(path,opt);
   const d=await r.json().catch(()=>({}));if(!r.ok)throw new Error(d.detail||r.status);return d;}
-function login(){ADMIN=$("adminToken").value.trim();loadSettings().then(()=>{loadTokens();loadStats();fillTokenFilter();loadRequests();}).catch(e=>alert("Ошибка входа: "+e.message));}
+function login(){ADMIN=$("adminToken").value.trim();loadSettings().then(()=>{loadTokens();loadStats();fillTokenFilter();fillArchiveTokenFilter();loadRequests();loadUsers();loadArchive();}).catch(e=>alert("Ошибка входа: "+e.message));}
 function say(el,msg,ok=true){$(el).textContent=msg;$(el).className="msg "+(ok?"ok":"err");}
 
 async function loadSettings(){
@@ -176,10 +210,14 @@ async function loadRequests(){
     const p=new URLSearchParams({limit,offset:REQ.page*limit});
     if($("fStatus").value)p.set("status",$("fStatus").value);
     if($("fToken").value)p.set("token_id",$("fToken").value);
+    if($("fFrom").value)p.set("date_from",$("fFrom").value);
+    if($("fTo").value)p.set("date_to",$("fTo").value);
     const d=await api("/api/admin/requests?"+p);
     REQ.total=d.total;
     $("reqRows").innerHTML=d.items.length?d.items.map(r=>`
       <tr class="row" onclick="openReq('${r.id}')">
+        <td onclick="event.stopPropagation()"><input type="checkbox" class="ckReq" data-id="${r.id}"
+             ${["queued","processing"].includes(r.status)?"disabled":""} style="width:auto"></td>
         <td class="mono">${r.id.slice(0,8)}…${r.in_worker?" <span class='badge b-processing'>●</span>":""}</td>
         <td>${esc(r.token_name||"—")}</td>
         <td><span class="badge b-${r.status}">${ST_RU[r.status]||r.status}</span>${r.status==="failed"&&r.error?` <span title="${esc(r.error)}" style="color:var(--err)">⚠</span>`:""}</td>
@@ -189,11 +227,24 @@ async function loadRequests(){
         <td>${r.tokens_total!=null?`${r.tokens_prompt??0}/${r.tokens_completion??0}/${r.tokens_total}`:"—"}</td>
         <td>${(r.created_at||"").replace("T"," ").slice(5,19)}</td>
         <td>${(r.finished_at||"—").replace?.("T"," ").slice(5,19)??"—"}</td>
-      </tr>`).join(""):`<tr><td colspan="9">Нет запросов по выбранному фильтру</td></tr>`;
+      </tr>`).join(""):`<tr><td colspan="10">Нет запросов по выбранному фильтру</td></tr>`;
+    $("ckAll").checked=false;
     const from=REQ.total?REQ.page*limit+1:0,to=Math.min(REQ.page*limit+limit,REQ.total);
     $("reqPageInfo").textContent=`${from}–${to} из ${REQ.total}`;
     say("reqMsg","",true);
   }catch(e){say("reqMsg","Ошибка загрузки очереди: "+e.message,false);}
+}
+function toggleAll(cb){document.querySelectorAll(".ckReq:not(:disabled)").forEach(c=>c.checked=cb.checked);}
+function selectedReqIds(){return [...document.querySelectorAll(".ckReq:checked")].map(c=>c.dataset.id);}
+async function archiveSelected(){
+  const ids=selectedReqIds();
+  if(!ids.length){say("reqMsg","Отметьте чекбоксом заявки (только выполненные/с ошибкой), которые нужно убрать в архив.",false);return;}
+  if(!confirm(`Архивировать ${ids.length} заявок? Они переместятся в JSON-файл архива и исчезнут из основной таблицы.`))return;
+  try{
+    const r=await api("/api/admin/archive",{method:"POST",body:JSON.stringify({request_ids:ids})});
+    say("reqMsg",`✔ В архив помещено: ${r.archived} (файл ${r.archive_file})`);
+    REQ.page=0;loadRequests();loadArchive();loadUsers();loadStats();fillTokenFilter();
+  }catch(e){say("reqMsg","Ошибка архивации: "+e.message,false);}
 }
 function reqPage(dir){
   const limit=+$("fLimit").value||50;
@@ -224,6 +275,108 @@ async function openReq(id){
 }
 function closeModal(){$("modal").style.display="none";}
 document.addEventListener("keydown",e=>{if(e.key==="Escape")closeModal();});
+
+// ------------------------------------------------- пользователи (аналитика)
+async function loadUsers(){
+  if(!ADMIN)return;
+  try{
+    const d=await api("/api/admin/users");
+    $("userRows").innerHTML=d.users.length?d.users.map(u=>`
+      <tr class="row" onclick="openUser('${u.token_id}')">
+        <td>${esc(u.name)}</td>
+        <td>${u.revoked?"<span class='badge b-failed'>отозван</span>":"<span class='badge b-done'>активен</span>"}</td>
+        <td>${u.requests}</td><td>${u.by_status.done||0}</td>
+        <td style="${u.failed?"color:var(--err);font-weight:600":""}">${u.failed||0}</td>
+        <td>${u.tokens_prompt} / ${u.tokens_completion} / <b>${u.tokens_total}</b></td>
+        <td>${(u.first_seen||"—").replace("T"," ").slice(5,16)}</td>
+        <td>${(u.last_seen||"—").replace("T"," ").slice(5,16)}</td>
+        <td><button class="secondary" onclick="event.stopPropagation();openUser('${u.token_id}')">Подробности</button></td>
+      </tr>`).join(""):`<tr><td colspan="9">Нет пользователей — выдайте токен доступа.</td></tr>`;
+    say("userMsg","",true);
+  }catch(e){say("userMsg","Ошибка загрузки аналитики: "+e.message,false);}
+}
+async function openUser(tid){
+  try{
+    const u=await api("/api/admin/users/"+tid);
+    const s=u.stats||{};
+    const days=(u.by_day||[]).slice(0,30).map(d=>
+      `<tr><td>${d.date}</td><td>${d.requests}</td><td>${d.failed}</td><td>${d.tokens_prompt}</td><td>${d.tokens_completion}</td><td><b>${d.tokens_total}</b></td></tr>`).join("");
+    const errs=(s.errors||[]).map(e=>
+      `<tr><td class="mono"><a href="#" onclick="event.preventDefault();openReq('${e.id}')">${e.id.slice(0,8)}…</a></td><td>${(e.created_at||"").replace("T"," ").slice(5,16)}</td><td>${e.attempts}</td><td style="color:var(--err)">${esc((e.error||"").slice(0,120))}</td></tr>`).join("");
+    const models=(s.by_model||[]).map(m=>`<tr><td>${esc(m.m)}</td><td>${m.n}</td><td>${m.t}</td></tr>`).join("");
+    $("mTitle").textContent="Пользователь: "+u.name;
+    $("mBody").innerHTML=`
+      <table>
+        <tr><td>Токен (ID)</td><td class="mono">${u.id}</td></tr>
+        <tr><td>Состояние</td><td>${u.revoked?"отозван":"активен"}, выдан ${esc(u.created_at)}</td></tr>
+        <tr><td>Всего запросов (включая архив)</td><td><b>${s.requests||0}</b> · диалогов: ${s.conversations||0}</td></tr>
+        <tr><td>Статусы</td><td>${Object.entries(s.by_status||{}).map(([k,v])=>`<span class="badge b-${k}">${ST_RU[k]||k}: ${v}</span>`).join(" ")||"—"}</td></tr>
+        <tr><td>Токены LLM</td><td>prompt: ${s.tokens_prompt||0} · completion: ${s.tokens_completion||0} · всего: <b>${s.tokens_total||0}</b></td></tr>
+        <tr><td>Активность</td><td>первый: ${esc(s.first_seen||"—")} · последний: ${esc(s.last_seen||"—")}</td></tr>
+        <tr><td>В архиве</td><td>${u.archived_total} заявок (см. секцию «Архив»)</td></tr>
+      </table>
+      ${models?`<label style="margin-top:12px">Запросы по моделям</label><table><tr><th>Модель</th><th>Запросов</th><th>Токенов</th></tr>${models}</table>`:""}
+      ${days?`<label style="margin-top:12px">По дням</label><table><tr><th>Дата</th><th>Запр.</th><th>Ошибок</th><th>prompt</th><th>completion</th><th>всего</th></tr>${days}</table>`:""}
+      ${errs?`<label style="margin-top:12px;color:var(--err)">Ошибки и проблемные заявки (последние 50)</label><table><tr><th>ID</th><th>Дата</th><th>Поп.</th><th>Ошибка</th></tr>${errs}</table>`:"<p style='color:var(--ok)'>Ошибок нет ✔</p>"}`;
+    $("modal").style.display="flex";
+  }catch(e){alert("Не удалось открыть пользователя: "+e.message);}
+}
+
+// ------------------------------------------------------------------- архив
+const ARCH={page:0,total:0};
+async function fillArchiveTokenFilter(){
+  try{
+    const d=await api("/api/admin/tokens");
+    const sel=$("aToken"),cur=sel.value;
+    sel.innerHTML="<option value=''>все клиенты</option>"+
+      d.tokens.map(t=>`<option value="${t.id}">${esc(t.name)}</option>`).join("");
+    sel.value=cur;
+  }catch(e){}
+}
+async function loadArchive(){
+  if(!ADMIN)return;
+  try{
+    const limit=50;
+    const p=new URLSearchParams({limit,offset:ARCH.page*limit});
+    if($("aToken").value)p.set("token_id",$("aToken").value);
+    if($("aFrom").value)p.set("date_from",$("aFrom").value);
+    if($("aTo").value)p.set("date_to",$("aTo").value);
+    const d=await api("/api/admin/archive?"+p);
+    ARCH.total=d.total;
+    $("archRows").innerHTML=d.items.length?d.items.map(r=>`
+      <tr class="row" onclick="openReq('${r.id}')">
+        <td onclick="event.stopPropagation()"><input type="checkbox" class="ckArch" data-id="${r.id}" style="width:auto"></td>
+        <td class="mono">${r.id.slice(0,8)}…</td>
+        <td>${esc(r.token_name||"—")}</td>
+        <td><span class="badge b-${r.status}">${ST_RU[r.status]||r.status}</span></td>
+        <td title="${esc(r.prompt_preview)}">${esc((r.prompt_preview||"").slice(0,60))}${(r.prompt_preview||"").length>60?"…":""}</td>
+        <td>${r.tokens_total!=null?`${r.tokens_prompt??0}/${r.tokens_completion??0}/${r.tokens_total}`:"—"}</td>
+        <td>${(r.created_at||"").replace("T"," ").slice(5,19)}</td>
+        <td>${(r.archived_at||"").replace("T"," ").slice(5,19)}</td>
+        <td class="mono"><a href="/api/admin/archive/files/${encodeURIComponent(r.archive_file)}" target="_blank" onclick="event.stopPropagation()" title="Скачать JSON">${esc((r.archive_file||"").slice(-24))}</a></td>
+      </tr>`).join(""):`<tr><td colspan="9">Архив пуст. Отметьте выполненные заявки в таблице очереди и нажмите «Архивировать».</td></tr>`;
+    $("ckAllA").checked=false;
+    const from=ARCH.total?ARCH.page*limit+1:0,to=Math.min(ARCH.page*limit+limit,ARCH.total);
+    $("archPageInfo").textContent=`${from}–${to} из ${ARCH.total}`;
+    $("archFiles").innerHTML=(d.files||[]).length?("Файлы архива: "+d.files.map(f=>`<a href="/api/admin/archive/files/${encodeURIComponent(f)}" target="_blank"><code>${esc(f)}</code></a>`).join(" ")).replace(/ /g,"&nbsp;"):"";
+    say("archMsg","",true);
+  }catch(e){say("archMsg","Ошибка загрузки архива: "+e.message,false);}
+}
+function toggleAllA(cb){document.querySelectorAll(".ckArch").forEach(c=>c.checked=cb.checked);}
+async function restoreSelected(){
+  const ids=[...document.querySelectorAll(".ckArch:checked")].map(c=>c.dataset.id);
+  if(!ids.length){say("archMsg","Отметьте заявки в архиве, которые нужно вернуть в основную таблицу.",false);return;}
+  try{
+    const r=await api("/api/admin/archive/restore",{method:"POST",body:JSON.stringify({request_ids:ids})});
+    say("archMsg",`✔ Возвращено из архива: ${r.restored}`);
+    ARCH.page=0;loadArchive();REQ.page=0;loadRequests();loadUsers();
+  }catch(e){say("archMsg","Ошибка восстановления: "+e.message,false);}
+}
+function archPage(dir){
+  const next=ARCH.page+dir;
+  if(next<0||next*50>=ARCH.total)return;
+  ARCH.page=next;loadArchive();
+}
 
 setInterval(()=>{if(ADMIN){loadStats().catch(()=>{});loadRequests().catch(()=>{});}},5000);
 </script>

@@ -2,7 +2,9 @@
 from __future__ import annotations
 
 import os
+import uuid
 from contextlib import asynccontextmanager
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional
 
@@ -49,6 +51,10 @@ class ProfileIn(BaseModel):
     timeout: float = 300.0
 
 
+class ArchiveIn(BaseModel):
+    request_ids: list[str] = Field(min_length=1, max_length=1000)
+
+
 # ------------------------------------------------------------------- state
 class AppState:
     def __init__(self):
@@ -83,6 +89,18 @@ def create_app(data_dir: Optional[Path] = None,
     _ensure_admin_token(state.settings)
     db_path = state.settings.db_path or str(data_dir / "service.db")
     state.db = DB(db_path)
+    archive_dir = Path(db_path).parent / "archive"
+
+    def write_archive_json(rows: list[dict]) -> str:
+        """Сохранить архивированные заявки в JSON-файл; вернуть имя файла."""
+        import json as _json
+        archive_dir.mkdir(parents=True, exist_ok=True)
+        ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+        fname = f"archive_{ts}_{uuid.uuid4().hex[:6]}.json"
+        payload = {"archived_at": ts, "count": len(rows), "requests": rows}
+        with open(archive_dir / fname, "w", encoding="utf-8") as f:
+            _json.dump(payload, f, ensure_ascii=False, indent=2, default=str)
+        return fname
 
     @asynccontextmanager
     async def lifespan(_: FastAPI):
@@ -329,10 +347,13 @@ def create_app(data_dir: Optional[Path] = None,
     @app.get("/api/admin/requests")
     def admin_requests(status: Optional[str] = None,
                       token_id: Optional[str] = None,
+                      date_from: Optional[str] = None,
+                      date_to: Optional[str] = None,
                       limit: int = 100, offset: int = 0,
                       _: dict = Depends(require_admin)):
         limit = max(1, min(limit, 500))
-        total, rows = state.db.list_requests(status, token_id, limit, offset)
+        total, rows = state.db.list_requests(status, token_id, limit, offset,
+                                             date_from, date_to)
         cur = (state.worker.current_request_id if state.worker else None)
         for r in rows:
             r.pop("response_len", None)
@@ -342,7 +363,7 @@ def create_app(data_dir: Optional[Path] = None,
 
     @app.get("/api/admin/requests/{rid}")
     def admin_request_detail(rid: str, _: dict = Depends(require_admin)):
-        req = state.db.get_request(rid)
+        req = state.db.get_request(rid) or state.db.get_archived(rid)
         if not req:
             raise HTTPException(404, "Запрос не найден")
         t = state.db.one("SELECT id, name FROM tokens WHERE id=?",
@@ -356,6 +377,85 @@ def create_app(data_dir: Optional[Path] = None,
                 req["llm_messages"] = None
         req.pop("messages", None)
         return req
+
+    # ------------------------------------------------------------- archive
+    @app.post("/api/admin/archive")
+    def archive_requests(body: ArchiveIn, _: dict = Depends(require_admin)):
+        pending = [r for r in body.request_ids
+                   if (state.db.get_request(r) or {}).get("status")
+                   in ("queued", "processing")]
+        if pending:
+            raise HTTPException(400, "Нельзя архивировать заявки в очереди: "
+                                     + ", ".join(p[:8] for p in pending))
+        preview = [state.db.get_request(r) for r in body.request_ids]
+        preview = [p for p in preview if p]
+        fname = write_archive_json(preview)
+        moved = state.db.archive_requests(body.request_ids, fname)
+        return {"archived": len(moved), "archive_file": fname,
+                "ids": [m["id"] for m in moved]}
+
+    @app.get("/api/admin/archive")
+    def list_archive(token_id: Optional[str] = None,
+                     date_from: Optional[str] = None,
+                     date_to: Optional[str] = None,
+                     limit: int = 100, offset: int = 0,
+                     _: dict = Depends(require_admin)):
+        limit = max(1, min(limit, 500))
+        total, rows = state.db.list_archived(token_id, date_from, date_to,
+                                             limit, offset)
+        files = sorted(str(p.name) for p in archive_dir.glob("*.json")) \
+            if archive_dir.exists() else []
+        return {"total": total, "items": rows, "files": files}
+
+    @app.get("/api/admin/archive/files/{fname}")
+    def archive_file(fname: str, _: dict = Depends(require_admin)):
+        if "/" in fname or "\\" in fname or ".." in fname:
+            raise HTTPException(400, "Некорректное имя файла")
+        p = archive_dir / fname
+        if not p.exists():
+            raise HTTPException(404, "Файл архива не найден")
+        return FileResponse(p, media_type="application/json", filename=fname)
+
+    @app.post("/api/admin/archive/restore")
+    def restore_archive(body: ArchiveIn, _: dict = Depends(require_admin)):
+        restored = state.db.restore_requests(body.request_ids)
+        return {"restored": len(restored), "ids": [r["id"] for r in restored]}
+
+    # ------------------------------------------------------- user analytics
+    @app.get("/api/admin/users")
+    def admin_users(_: dict = Depends(require_admin)):
+        """Свод по каждому пользователю (токену доступа): текущая история + архив."""
+        out = []
+        for tk in state.db.list_tokens():
+            st = state.db.user_stats(tk["id"])
+            usage = state.db.usage_by_token(tk["id"])
+            out.append({
+                "token_id": tk["id"], "name": tk["name"],
+                "revoked": tk["revoked"], "created_at": tk["created_at"],
+                "requests": st.get("requests", 0),
+                "tokens_prompt": st.get("tokens_prompt", 0),
+                "tokens_completion": st.get("tokens_completion", 0),
+                "tokens_total": st.get("tokens_total", 0),
+                "by_status": st.get("by_status", {}),
+                "failed": st.get("by_status", {}).get("failed", 0),
+                "first_seen": st.get("first_seen"),
+                "last_seen": st.get("last_seen"),
+                "conversations": st.get("conversations", 0),
+                "active_requests": usage.get("n", 0),
+            })
+        return {"users": out}
+
+    @app.get("/api/admin/users/{tid}")
+    def admin_user_detail(tid: str, _: dict = Depends(require_admin)):
+        tk = state.db.one("SELECT id, name, created_at, revoked FROM tokens "
+                          "WHERE id=?", (tid,))
+        if not tk:
+            raise HTTPException(404, "Пользователь (токен) не найден")
+        stats = state.db.user_stats(tid)
+        days = state.db.usage_by_day(tid)
+        arch_total, arch_items = state.db.list_archived(tid, limit=200)
+        return {**tk, "stats": stats, "by_day": days,
+                "archived_total": arch_total, "archived_items": arch_items}
 
     # ----------------------------------------------------------- интерфейс
     @app.get("/", include_in_schema=False)

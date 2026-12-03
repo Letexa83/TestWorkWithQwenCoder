@@ -320,6 +320,134 @@ class GatewayTest(unittest.TestCase):
         code, _ = self.req("GET", f"/api/query/{q2['request_id']}", headers=U)
         self.assertEqual(code, 404, "заявки диалога не удалены")
 
+    # ------------------------------------------- архив + аналитика пользователей
+    def test_08_archive_and_users(self):
+        A = {"Authorization": "Bearer admin-test"}
+        _, body = self.req("POST", "/api/admin/tokens", json={"name": "Arhiv"},
+                           headers=A)
+        token = body["token"]
+        tid = body["token_id"]
+        U = {"Authorization": f"Bearer {token}"}
+
+        ids = []
+        for i in range(3):
+            _, r = self.req("POST", "/api/query", json={"prompt": f"архив {i}"},
+                            headers=U)
+            ids.append(r["request_id"])
+        deadline = time.time() + 30
+        while time.time() < deadline:
+            _, st = self.req("GET", "/api/admin/stats", headers=A)
+            done_ids = [i for i in ids
+                        if self.req("GET", f"/api/query/{i}", headers=U)[1]
+                        .get("status") == "done"]
+            if len(done_ids) == 3:
+                break
+            time.sleep(0.5)
+        self.assertEqual(len(done_ids), 3, "заявки не обработались")
+
+        # нельзя архивировать заявку, которой нет — просто не попадёт в архив
+        code, _ = self.req("POST", "/api/admin/archive",
+                           json={"request_ids": ["нет-такого-id"]}, headers=A)
+        self.assertEqual(code, 200)
+
+        code, ar = self.req("POST", "/api/admin/archive",
+                            json={"request_ids": ids[:2]}, headers=A)
+        self.assertEqual(code, 200, ar)
+        self.assertEqual(ar["archived"], 2)
+        fname = ar["archive_file"]
+        self.assertTrue(fname.endswith(".json"))
+
+        # пустой список id отклоняется (валидация)
+        code, _ = self.req("POST", "/api/admin/archive",
+                           json={"request_ids": []}, headers=A)
+        self.assertEqual(code, 422)
+
+        # архивированные заявки исчезли из основной таблицы (у владельца — 404)
+        for rid in ids[:2]:
+            code, _ = self.req("GET", f"/api/query/{rid}", headers=U)
+            self.assertEqual(code, 404, "заявка не удалена из очереди")
+        # оставшаяся видима
+        code, _ = self.req("GET", f"/api/query/{ids[2]}", headers=U)
+        self.assertEqual(code, 200)
+
+        # список архива + фильтр по пользователю и дате
+        code, lst = self.req("GET", f"/api/admin/archive?token_id={tid}",
+                             headers=A)
+        self.assertEqual(code, 200)
+        self.assertEqual(lst["total"], 2)
+        self.assertIn(fname, lst["files"])
+        today = time.strftime("%Y-%m-%d")
+        code, lst = self.req("GET",
+                             f"/api/admin/archive?date_from={today}&date_to={today}",
+                             headers=A)
+        self.assertEqual(code, 200)
+        self.assertGreaterEqual(lst["total"], 2)
+        code, lst = self.req("GET", "/api/admin/archive?date_from=2000-01-01&date_to=2000-01-02",
+                             headers=A)
+        self.assertEqual(lst["total"], 0, "фильтр по дате не работает")
+
+        # JSON-файл архива скачивается и содержит полные записи
+        code, payload = self.req("GET", "/api/admin/archive/files/" + fname,
+                                 headers=A)
+        async def _raw():
+            r = await self.client.get("/api/admin/archive/files/" + fname,
+                                      headers=A)
+            return r.status_code, r.json()
+        code, payload = run(_raw())
+        self.assertEqual(code, 200)
+        self.assertEqual(payload["count"], 2)
+        self.assertEqual({r["id"] for r in payload["requests"]}, set(ids[:2]))
+        self.assertTrue(all(r["response"].startswith("Эхо:")
+                            for r in payload["requests"]))
+        # защита от path traversal
+        code, _ = self.req("GET", "/api/admin/archive/files/..%2Fservice.db",
+                           headers=A)
+        self.assertIn(code, (400, 404))
+
+        # детали архивной заявки доступны админу
+        code, det = self.req("GET", "/api/admin/requests/" + ids[0], headers=A)
+        self.assertEqual(code, 200, det)
+        self.assertEqual(det["status"], "done")
+
+        # аналитика по пользователям
+        code, users = self.req("GET", "/api/admin/users", headers=A)
+        self.assertEqual(code, 200)
+        u = next(x for x in users["users"] if x["token_id"] == tid)
+        self.assertEqual(u["requests"], 3, "учитывается только активная таблица")
+        self.assertEqual(u["by_status"].get("done"), 3)
+        self.assertEqual(u["tokens_total"], 3 * 18)
+        self.assertEqual(u["failed"], 0)
+
+        code, ud = self.req("GET", f"/api/admin/users/{tid}", headers=A)
+        self.assertEqual(code, 200)
+        self.assertEqual(ud["stats"]["requests"], 3)
+        self.assertEqual(ud["archived_total"], 2)
+        dates = [d["date"] for d in ud["by_day"]]
+        self.assertIn(today, dates)
+        day = ud["by_day"][dates.index(today)]
+        self.assertEqual(day["requests"], 3)
+        self.assertEqual(day["tokens_total"], 3 * 18)
+
+        # восстановление из архива
+        code, rs = self.req("POST", "/api/admin/archive/restore",
+                            json={"request_ids": ids[:2]}, headers=A)
+        self.assertEqual(code, 200)
+        self.assertEqual(rs["restored"], 2)
+        for rid in ids[:2]:
+            code, _ = self.req("GET", f"/api/query/{rid}", headers=U)
+            self.assertEqual(code, 200, "заявка не вернулась из архива")
+        code, lst = self.req("GET", f"/api/admin/archive?token_id={tid}",
+                             headers=A)
+        self.assertEqual(lst["total"], 0)
+
+        # в очереди нельзя архивировать (queued)
+        _, pend = self.req("POST", "/api/query", json={"prompt": "pending"},
+                           headers=U)
+        code, err = self.req("POST", "/api/admin/archive",
+                             json={"request_ids": [pend["request_id"]]},
+                             headers=A)
+        self.assertEqual(code, 400, "разрешили архивировать живую очередь")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

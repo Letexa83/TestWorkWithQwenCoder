@@ -45,10 +45,33 @@ CREATE TABLE IF NOT EXISTS conversations (
     updated_at TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS archived_requests (
+    id             TEXT PRIMARY KEY,     -- исходный ID заявки
+    token_id       TEXT,
+    conversation_id TEXT,
+    prompt         TEXT,
+    model          TEXT,
+    status         TEXT,
+    attempts       INTEGER,
+    error          TEXT,
+    response       TEXT,
+    created_at     TEXT,
+    started_at     TEXT,
+    finished_at    TEXT,
+    tokens_prompt  INTEGER,
+    tokens_completion INTEGER,
+    tokens_total   INTEGER,
+    messages       TEXT,
+    archived_at    TEXT NOT NULL,
+    archive_file   TEXT NOT NULL          -- JSON-файл архива, где лежит запись
+);
+
 CREATE INDEX IF NOT EXISTS ix_requests_status ON requests(status);
 CREATE INDEX IF NOT EXISTS ix_requests_created ON requests(created_at);
 CREATE INDEX IF NOT EXISTS ix_requests_conv ON requests(conversation_id);
 CREATE INDEX IF NOT EXISTS ix_conversations_token ON conversations(token_id);
+CREATE INDEX IF NOT EXISTS ix_arch_token ON archived_requests(token_id);
+CREATE INDEX IF NOT EXISTS ix_arch_created ON archived_requests(created_at);
 """
 
 
@@ -206,12 +229,17 @@ class DB:
 
     def list_requests(self, status: Optional[str] = None,
                      token_id: Optional[str] = None, limit: int = 100,
-                     offset: int = 0) -> tuple[int, list[dict[str, Any]]]:
+                     offset: int = 0, date_from: Optional[str] = None,
+                     date_to: Optional[str] = None) -> tuple[int, list[dict[str, Any]]]:
         where, params = [], []
         if status:
             where.append("r.status=?"); params.append(status)
         if token_id:
             where.append("r.token_id=?"); params.append(token_id)
+        if date_from:
+            where.append("date(r.created_at) >= date(?)"); params.append(date_from)
+        if date_to:
+            where.append("date(r.created_at) <= date(?)"); params.append(date_to)
         wsql = ("WHERE " + " AND ".join(where)) if where else ""
         total = self.one(
             f"SELECT COUNT(*) c FROM requests r {wsql}", tuple(params))["c"]
@@ -234,6 +262,162 @@ class DB:
             "FROM requests WHERE token_id=?", (tid,),
         )
         return row or {}
+
+    # ------------------------------------------------------- user analytics
+    def usage_by_day(self, tid: str) -> list[dict[str, Any]]:
+        """Активность пользователя по дням (основная таблица + архив)."""
+        rows = self.query(
+            "SELECT date(created_at) d, COUNT(*) n, "
+            "COALESCE(SUM(tokens_prompt),0) p, "
+            "COALESCE(SUM(tokens_completion),0) c, "
+            "COALESCE(SUM(tokens_total),0) t, "
+            "SUM(CASE WHEN status='failed' THEN 1 ELSE 0 END) f "
+            "FROM requests WHERE token_id=? GROUP BY d "
+            "UNION ALL "
+            "SELECT date(created_at) d, COUNT(*) n, "
+            "COALESCE(SUM(tokens_prompt),0) p, "
+            "COALESCE(SUM(tokens_completion),0) c, "
+            "COALESCE(SUM(tokens_total),0) t, "
+            "SUM(CASE WHEN status='failed' THEN 1 ELSE 0 END) f "
+            "FROM archived_requests WHERE token_id=? GROUP BY d",
+            (tid, tid),
+        )
+        agg: dict[str, dict[str, Any]] = {}
+        for r in rows:
+            a = agg.setdefault(r["d"], {"date": r["d"], "requests": 0,
+                                        "tokens_prompt": 0,
+                                        "tokens_completion": 0,
+                                        "tokens_total": 0, "failed": 0})
+            for k_src, k_dst in (("n", "requests"), ("p", "tokens_prompt"),
+                                 ("c", "tokens_completion"),
+                                 ("t", "tokens_total"), ("f", "failed")):
+                a[k_dst] += r[k_src] or 0
+        return sorted(agg.values(), key=lambda x: x["date"], reverse=True)
+
+    def user_stats(self, tid: str) -> dict[str, Any]:
+        """Сводка по пользователю: статусы/ошибки/модели/диалоги (вкл. архив)."""
+        union = ("SELECT id, token_id, conversation_id, prompt, model, status, "
+                 "attempts, error, response, created_at, started_at, "
+                 "finished_at, tokens_prompt, tokens_completion, tokens_total "
+                 "FROM requests WHERE token_id=? UNION ALL "
+                 "SELECT id, token_id, conversation_id, prompt, model, status, "
+                 "attempts, error, response, created_at, started_at, "
+                 "finished_at, tokens_prompt, tokens_completion, tokens_total "
+                 "FROM archived_requests WHERE token_id=?")
+        params = (tid, tid)
+        by_status = self.query(
+            f"SELECT status, COUNT(*) n FROM ({union}) GROUP BY status", params)
+        by_model = self.query(
+            f"SELECT COALESCE(model,'(default)') m, COUNT(*) n, "
+            f"COALESCE(SUM(tokens_total),0) t FROM ({union}) GROUP BY m "
+            f"ORDER BY n DESC", params)
+        errors = self.query(
+            f"SELECT id, error, attempts, created_at, finished_at "
+            f"FROM ({union}) WHERE status='failed' OR error IS NOT NULL "
+            f"ORDER BY created_at DESC LIMIT 50", params)
+        tot = self.one(
+            f"SELECT COUNT(*) requests, "
+            f"COALESCE(SUM(tokens_prompt),0) tokens_prompt, "
+            f"COALESCE(SUM(tokens_completion),0) tokens_completion, "
+            f"COALESCE(SUM(tokens_total),0) tokens_total, "
+            f"MIN(created_at) first_seen, MAX(created_at) last_seen "
+            f"FROM ({union})", params) or {}
+        convs = self.one(
+            "SELECT COUNT(*) c FROM conversations WHERE token_id=?",
+            (tid,)) or {}
+        tot["by_status"] = {r["status"]: r["n"] for r in by_status}
+        tot["by_model"] = by_model
+        tot["errors"] = errors
+        tot["conversations"] = convs.get("c", 0)
+        return tot
+
+    # -------------------------------------------------------------- archive
+    def archive_requests(self, rids: list[str],
+                         archive_file: str) -> list[dict[str, Any]]:
+        """Перенести заявки из requests в archived_requests. Возвращает строки."""
+        moved: list[dict[str, Any]] = []
+        ts = now_iso()
+        for rid in rids:
+            row = self.get_request(rid)
+            if not row:
+                continue
+            if row["status"] in ("queued", "processing"):
+                raise ValueError(f"Заявка {rid[:8]} ещё в очереди ({row['status']}), "
+                                 f"архивировать можно только done/failed")
+            cols = ["id", "token_id", "conversation_id", "prompt", "model",
+                    "status", "attempts", "error", "response", "created_at",
+                    "started_at", "finished_at", "tokens_prompt",
+                    "tokens_completion", "tokens_total", "messages"]
+            vals = [row.get(c) for c in cols]
+            self.execute(
+                "INSERT OR REPLACE INTO archived_requests(" +
+                ",".join(cols) + ", archived_at, archive_file) "
+                "VALUES(" + ",".join(["?"] * len(cols)) + ",?,?)",
+                tuple(vals) + (ts, archive_file),
+            )
+            self.execute("DELETE FROM requests WHERE id=?", (rid,))
+            moved.append(row)
+        # чистим диалоги, в которых не осталось сообщений
+        for cid in {m.get("conversation_id") for m in moved if m.get("conversation_id")}:
+            left = self.one("SELECT COUNT(*) c FROM requests WHERE conversation_id=?",
+                            (cid,))
+            if left and left["c"] == 0:
+                self.execute("DELETE FROM conversations WHERE id=?", (cid,))
+        return moved
+
+    def list_archived(self, token_id: Optional[str] = None,
+                      date_from: Optional[str] = None,
+                      date_to: Optional[str] = None,
+                      limit: int = 100, offset: int = 0
+                      ) -> tuple[int, list[dict[str, Any]]]:
+        where, params = [], []
+        if token_id:
+            where.append("a.token_id=?"); params.append(token_id)
+        if date_from:
+            where.append("date(a.created_at) >= date(?)"); params.append(date_from)
+        if date_to:
+            where.append("date(a.created_at) <= date(?)"); params.append(date_to)
+        wsql = ("WHERE " + " AND ".join(where)) if where else ""
+        total = self.one(
+            f"SELECT COUNT(*) c FROM archived_requests a {wsql}",
+            tuple(params))["c"]
+        rows = self.query(
+            "SELECT a.id, a.token_id, t.name AS token_name, a.conversation_id, "
+            "a.model, a.status, a.attempts, a.error, a.created_at, a.finished_at, "
+            "a.tokens_prompt, a.tokens_completion, a.tokens_total, a.archived_at, "
+            "a.archive_file, SUBSTR(a.prompt,1,200) AS prompt_preview "
+            f"FROM archived_requests a LEFT JOIN tokens t ON t.id=a.token_id {wsql} "
+            "ORDER BY a.archived_at DESC, a.created_at DESC LIMIT ? OFFSET ?",
+            tuple(params) + (limit, offset),
+        )
+        return total, rows
+
+    def get_archived(self, rid: str) -> Optional[dict[str, Any]]:
+        return self.one("SELECT * FROM archived_requests WHERE id=?", (rid,))
+
+    def restore_requests(self, rids: list[str]) -> list[dict[str, Any]]:
+        """Вернуть заявки из архива в основную таблицу."""
+        restored: list[dict[str, Any]] = []
+        cols = ["id", "token_id", "conversation_id", "prompt", "model",
+                "status", "attempts", "error", "response", "created_at",
+                "started_at", "finished_at", "tokens_prompt",
+                "tokens_completion", "tokens_total", "messages"]
+        for rid in rids:
+            row = self.get_archived(rid)
+            if not row:
+                continue
+            vals = [row.get(c) for c in cols]
+            self.execute(
+                "INSERT OR REPLACE INTO requests(" + ",".join(cols) + ") VALUES("
+                + ",".join(["?"] * len(cols)) + ")", tuple(vals))
+            self.execute("DELETE FROM archived_requests WHERE id=?", (rid,))
+            if row.get("conversation_id"):
+                conv = self.get_conversation(row["conversation_id"])
+                if not conv:  # диалог был удалён вместе с историей — воссоздаём
+                    self.create_conversation(row["conversation_id"],
+                                             row["token_id"] or "", None)
+            restored.append(row)
+        return restored
 
     # ---------------------------------------------------------- conversations
     def create_conversation(self, cid: str, token_id: str,
