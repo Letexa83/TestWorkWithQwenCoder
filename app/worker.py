@@ -102,9 +102,5 @@ class QueueWorker(threading.Thread):
         return True
 
     def _update_positions(self) -> None:
-        """Актуализировать номер в очереди для всех queued-заявок."""
-        snapshot = self.db.queue_snapshot()
-        for idx, rid in enumerate(snapshot):
-            # позиция = место среди queued (processing-заявка идёт первой в снимке)
-            pos = idx  # 0 для processing, 1..N для queued
-            self.db.set_position(rid, pos if pos > 0 else None)
+        """Актуализировать номера очереди (processing=0, queued=1..N)."""
+        self.db.refresh_positions()

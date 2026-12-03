@@ -200,9 +200,13 @@ class DB:
     # --------------------------------------------------------------- requests
     def add_request(self, rid: str, token_id: str, prompt: str,
                     model: Optional[str],
-                    conversation_id: Optional[str] = None) -> None:
-        # prompt_full — полная копия промпта для диагностики; prompt может
-        # обрезаться старыми версиями схемы, этот столбец не трогаем никогда.
+                    conversation_id: Optional[str] = None) -> int:
+        """Добавить заявку в очередь. Возвращает её номер в очереди.
+
+        Номер проставляется СРАЗУ при добавлении (иначе новый запрос
+        показывается с прочерком до первого шага worker'а). Нумерация:
+        processing-заявка = 0, queued = 1..N по порядку очереди.
+        """
         seq = self.one("SELECT COALESCE(MAX(seq),0)+1 s FROM requests")["s"]
         self.execute(
             "INSERT INTO requests(id, token_id, conversation_id, prompt, "
@@ -211,6 +215,27 @@ class DB:
             (rid, token_id, conversation_id, prompt, prompt, model,
              "queued", now_iso(), seq),
         )
+        self.refresh_positions()
+        row = self.one("SELECT position FROM requests WHERE id=?", (rid,))
+        return int(row["position"]) if row and row["position"] is not None else 0
+
+    def refresh_positions(self) -> None:
+        """Пересчитать номера очереди для всех queued-заявок.
+
+        Вызывается при каждом изменении состава очереди: добавление
+        заявки, старт обработки, завершение, ошибка, requeue. Если
+        активный (processing) запрос меняется — позиции оставшихся
+        пересчитываются заново.
+        """
+        snap = self.queue_snapshot()  # processing первым, затем queued по seq
+        for idx, rid in enumerate(snap):
+            pos = idx if idx > 0 else None  # processing — вне очереди
+            self.execute(
+                "UPDATE requests SET position=? WHERE id=? AND status='queued'",
+                (pos, rid))
+        # страховка: у processing позиция всегда NULL
+        self.execute(
+            "UPDATE requests SET position=NULL WHERE status='processing'")
 
     def get_request(self, rid: str) -> Optional[dict[str, Any]]:
         return self.one("SELECT * FROM requests WHERE id=?", (rid,))
@@ -276,10 +301,11 @@ class DB:
             raise ValueError("Пустой ответ LLM нельзя сохранять как done")
         self.execute(
             "UPDATE requests SET status='done', response=?, prompt_full=COALESCE(prompt_full, prompt), "
-            "tokens_prompt=?, tokens_completion=?, tokens_total=?, error=NULL, finished_at=? "
+            "tokens_prompt=?, tokens_completion=?, tokens_total=?, error=NULL, finished_at=?, position=NULL "
             "WHERE id=?",
             (response, tp, tc, tp + tc, now_iso(), rid),
         )
+        self.refresh_positions()  # заявка ушла из очереди -> сдвиг номеров
 
     def requeue(self, rid: str, attempts: int, error: str) -> None:
         """Вернуть в конец очереди (seq обновляется -> будет последней).
@@ -293,13 +319,15 @@ class DB:
             "WHERE id=?",
             (attempts, error, seq, rid),
         )
+        self.refresh_positions()  # очередь изменилась -> пересчёт номеров
 
     def mark_failed(self, rid: str, attempts: int, error: str) -> None:
         self.execute(
             "UPDATE requests SET status='failed', attempts=?, error=?, "
-            "finished_at=? WHERE id=?",
+            "finished_at=?, position=NULL WHERE id=?",
             (attempts, error, now_iso(), rid),
         )
+        self.refresh_positions()  # заявка ушла из очереди -> сдвиг номеров
 
     def stats(self) -> dict[str, Any]:
         out: dict[str, Any] = {}

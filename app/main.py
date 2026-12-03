@@ -161,13 +161,12 @@ def create_app(data_dir: Optional[Path] = None,
             if not conv or conv["token_id"] != tok["id"]:
                 raise HTTPException(404, "Диалог не найден")
         rid = new_id()
-        state.db.add_request(rid, tok["id"], q.prompt, q.model,
-                             conversation_id=q.conversation_id)
+        pos = state.db.add_request(rid, tok["id"], q.prompt, q.model,
+                                   conversation_id=q.conversation_id)
         if q.conversation_id:
             state.db.touch_conversation(q.conversation_id)
-        pos = len([i for i in state.db.queue_snapshot() if i != rid])
         return {"request_id": rid, "status": "queued",
-                "queue_position": max(pos, 0),
+                "queue_position": pos,
                 "conversation_id": q.conversation_id}
 
     # ------------------------------------------------- conversations (диалоги)
@@ -228,8 +227,10 @@ def create_app(data_dir: Optional[Path] = None,
         if req["status"] in ("done", "failed"):
             return {"request_id": rid, "status": req["status"],
                     "queue_position": None}
-        snap = state.db.queue_snapshot()
-        pos = snap.index(rid) if rid in snap else None
+        pos = req.get("position")  # пересчитывается при любом изменении очереди
+        if pos is None and req["status"] != "processing":
+            snap = state.db.queue_snapshot()
+            pos = snap.index(rid) if rid in snap else None
         return {"request_id": rid, "status": req["status"],
                 "queue_position": pos}  # 0 = обрабатывается сейчас
 
@@ -270,8 +271,13 @@ def create_app(data_dir: Optional[Path] = None,
         elif req["status"] == "failed":
             out["error"] = req["error"]
         else:
-            snap = state.db.queue_snapshot()
-            out["queue_position"] = snap.index(rid) if rid in snap else None
+            # позиция берём из БД (пересчитывается при каждом изменении
+            # очереди); страховка — если NULL, считаем по снимку
+            pos = req.get("position")
+            if pos is None:
+                snap = state.db.queue_snapshot()
+                pos = snap.index(rid) if rid in snap else None
+            out["queue_position"] = pos
         return out
 
     def _get_owned(rid: str, tok: dict) -> dict:
