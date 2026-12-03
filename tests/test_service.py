@@ -20,7 +20,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import httpx
 
 from app.config import Settings
-from app.lm_client import LMStudioClient
+from app.db import DB
+from app.lm_client import LMStudioClient, LMStudioError
 from app.main import create_app
 from app.worker import QueueWorker
 import chat_client
@@ -601,6 +602,120 @@ class GatewayTest(unittest.TestCase):
             r = db.get_request("r1")
             self.assertEqual(r["status"], "failed")
             self.assertEqual(r["response"], None)
+
+
+    def test_11_reasoning_and_empty_choices(self):
+        """reasoning_content вместо content -> текст берётся; пустой choices -> ошибка."""
+        import json as _json
+
+        from app.config import LMProfile
+        from app.lm_client import LMStudioClient, LMStudioError
+
+        class Resp:
+            def __init__(self, payload):
+                self._payload = payload
+                self.status_code = 200
+                self.text = _json.dumps(payload)
+
+            def json(self):
+                return self._payload
+
+        class FakeHttp:
+            def __init__(self, payload):
+                self.payload = payload
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+            def post(self, url, json=None, headers=None):
+                return Resp(self.payload)
+
+        prof = LMProfile(name="default", base_url="http://lm/v1",
+                         api_key="", model="r1", active=True)
+        c = LMStudioClient(prof)
+
+        # 1. reasoning-модель: content пустой, текст в reasoning_content
+        real = httpx.Client
+        httpx.Client = lambda **kw: FakeHttp({  # type: ignore
+            "choices": [{"message": {"content": "",
+                                     "reasoning_content": "Думаю: 4"},
+                         "finish_reason": "stop"}],
+            "usage": {"prompt_tokens": 10, "completion_tokens": 5}})
+        try:
+            out = c.chat("2+2?")
+        finally:
+            httpx.Client = real  # type: ignore
+        self.assertEqual(out["text"], "Думаю: 4")
+
+        # 2. choices=[] (переполнение контекста) -> LMStudioError, не пустой done
+        httpx.Client = lambda **kw: FakeHttp({"choices": []})  # type: ignore
+        try:
+            self.assertRaises(LMStudioError, c.chat, "запрос")
+        finally:
+            httpx.Client = real  # type: ignore
+
+        # 3. worker с такой моделью: заявка НЕ становится done без текста
+        class ReasonOnlyLM(__import__("app.lm_client", fromlist=["LMStudioClient"]).LMStudioClient):
+            def chat(self, prompt, model=None, system=None, messages=None):
+                return {"text": "рассуждение вслух", "tokens_prompt": 3,
+                        "tokens_completion": 2, "model": "m"}
+
+        with tempfile.TemporaryDirectory() as td:
+            db = DB(Path(td) / "t.db")
+            db.add_token("tk", "rz", "hash-rz")
+            db.add_request("r1", "tk", "вопрос", None)
+            st = Settings(max_attempts=3, poll_interval=0.01,
+                          profiles=[LMProfile(name="default", active=True)],
+                          active_profile="default")
+            w = QueueWorker(db, lambda: st,
+                            client_factory=lambda s: ReasonOnlyLM(s.active()))
+            w.step_once()
+            r = db.get_request("r1")
+            self.assertEqual(r["status"], "done")
+            self.assertEqual(r["response"], "рассуждение вслух")
+
+    def test_12_requeue_keeps_history_order(self):
+        """requeue ставит в конец очереди, но НЕ ломает порядок истории диалога."""
+        from app.config import LMProfile
+
+        class FailFirstLM(__import__("app.lm_client", fromlist=["LMStudioClient"]).LMStudioClient):
+            calls = 0
+            def chat(self, prompt, model=None, system=None, messages=None):
+                FailFirstLM.calls += 1
+                if FailFirstLM.calls == 1:
+                    raise LMStudioError("временный сбой")
+                return {"text": f"Эхо: {prompt}", "tokens_prompt": 2,
+                        "tokens_completion": 2, "model": "m"}
+
+        with tempfile.TemporaryDirectory() as td:
+            db = DB(Path(td) / "t.db")
+            db.add_token("tk", "rq", "hash-rq")
+            db.create_conversation("cv", "tk", "тест")
+            db.add_request("a", "tk", "первое", None, conversation_id="cv")
+            db.add_request("b", "tk", "второе", None, conversation_id="cv")
+            st = Settings(max_attempts=3, poll_interval=0.01,
+                          profiles=[LMProfile(name="default", active=True)],
+                          active_profile="default")
+            w = QueueWorker(db, lambda: st,
+                            client_factory=lambda s: FailFirstLM(s.active()))
+            # попытка 1 для 'a' падает -> requeue в конец
+            w.step_once()
+            self.assertEqual(db.get_request("a")["status"], "queued")
+            snap = db.queue_snapshot()
+            self.assertEqual(snap, ["b", "a"],
+                             "после requeue заявка должна быть последней")
+            # 'b' обрабатывается первой, затем ретраится 'a'
+            w.step_once()   # b -> done
+            w.step_once()   # a (попытка 2) -> done
+            hist = db.history_messages("cv", limit=200)
+            pairs = [(hist[i]["content"], hist[i + 1]["content"])
+                     for i in range(0, len(hist), 2)]
+            self.assertEqual(pairs[0][0], "первое",
+                             "история переставлена: requeue изменил created_at")
+            self.assertEqual(pairs[1][0], "второе")
 
 
 if __name__ == "__main__":

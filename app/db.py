@@ -36,7 +36,8 @@ CREATE TABLE IF NOT EXISTS requests (
     finished_at    TEXT,
     tokens_prompt  INTEGER,
     tokens_completion INTEGER,
-    tokens_total   INTEGER
+    tokens_total   INTEGER,
+    seq            INTEGER                  -- монотонный порядок (надежнее времени)
 );
 
 CREATE TABLE IF NOT EXISTS conversations (
@@ -83,7 +84,9 @@ CREATE INDEX IF NOT EXISTS ix_arch_created ON archived_requests(created_at);
 
 
 def now_iso() -> str:
-    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+    # microseconds важны: при одинаковом времени двух заявок за одну секунду
+    # сортировка очереди/истории без них давала неверный порядок (гонка)
+    return datetime.now(timezone.utc).isoformat(timespec="microseconds")
 
 
 class DB:
@@ -109,6 +112,11 @@ class DB:
         # полные тексты для диагностики (могут отсутствовать в старых БД)
         if "prompt_full" not in cols:
             self.execute("ALTER TABLE requests ADD COLUMN prompt_full TEXT")
+        if "seq" not in cols:
+            # монотонный счётчик порядка заявок; для старых строк — по created_at
+            self.execute("ALTER TABLE requests ADD COLUMN seq INTEGER")
+            self.execute(
+                "UPDATE requests SET seq = rowid WHERE seq IS NULL")
         acols = ({r["name"] for r in self.query("PRAGMA table_info(archived_requests)")}
                  if self.has_table("archived_requests") else set())
         if acols and "prompt_full" not in acols:
@@ -195,11 +203,13 @@ class DB:
                     conversation_id: Optional[str] = None) -> None:
         # prompt_full — полная копия промпта для диагностики; prompt может
         # обрезаться старыми версиями схемы, этот столбец не трогаем никогда.
+        seq = self.one("SELECT COALESCE(MAX(seq),0)+1 s FROM requests")["s"]
         self.execute(
             "INSERT INTO requests(id, token_id, conversation_id, prompt, "
-            "prompt_full, model, status, created_at) VALUES(?,?,?,?,?,?,?,?)",
+            "prompt_full, model, status, created_at, seq) "
+            "VALUES(?,?,?,?,?,?,?,?,?)",
             (rid, token_id, conversation_id, prompt, prompt, model,
-             "queued", now_iso()),
+             "queued", now_iso(), seq),
         )
 
     def get_request(self, rid: str) -> Optional[dict[str, Any]]:
@@ -221,7 +231,8 @@ class DB:
                 return None
             row = c.execute(
                 "SELECT * FROM requests WHERE status='queued' "
-                "ORDER BY created_at ASC, rowid ASC LIMIT 1").fetchone()
+                "ORDER BY COALESCE(seq, 9223372036854775807) ASC, "
+                "created_at ASC, rowid ASC LIMIT 1").fetchone()
             if not row:
                 return None
             req = dict(row)
@@ -240,7 +251,8 @@ class DB:
         """ID всех заявок в порядке очереди (queued + processing первым)."""
         rows = self.query(
             "SELECT id, status FROM requests WHERE status IN ('queued','processing') "
-            "ORDER BY CASE status WHEN 'processing' THEN 0 ELSE 1 END, created_at ASC"
+            "ORDER BY CASE status WHEN 'processing' THEN 0 ELSE 1 END, "
+            "COALESCE(seq, 9223372036854775807) ASC, created_at ASC"
         )
         return [r["id"] for r in rows]
 
@@ -270,11 +282,16 @@ class DB:
         )
 
     def requeue(self, rid: str, attempts: int, error: str) -> None:
-        """Вернуть в конец очереди (created_at обновляется -> будет последним)."""
+        """Вернуть в конец очереди (seq обновляется -> будет последней).
+
+        created_at НЕ трогаем: он нужен для честной статистики и сортировки
+        истории диалога.
+        """
+        seq = self.one("SELECT COALESCE(MAX(seq),0)+1 s FROM requests")["s"]
         self.execute(
-            "UPDATE requests SET status='queued', attempts=?, error=?, created_at=? "
+            "UPDATE requests SET status='queued', attempts=?, error=?, seq=? "
             "WHERE id=?",
-            (attempts, error, now_iso(), rid),
+            (attempts, error, seq, rid),
         )
 
     def mark_failed(self, rid: str, attempts: int, error: str) -> None:
@@ -583,7 +600,8 @@ class DB:
             "SELECT id, prompt, response, status, error, attempts, created_at, "
             "started_at, finished_at, tokens_prompt, tokens_completion, "
             "tokens_total FROM requests WHERE conversation_id=? "
-            "ORDER BY created_at ASC", (cid,),
+            "ORDER BY created_at ASC, rowid ASC",
+            (cid,),
         )
 
 

@@ -313,10 +313,11 @@ async function openReq(id){
       <label style="margin-top:12px">Промпт</label><pre>${esc(r.prompt)}</pre>
       ${r.response?`<label>Ответ LLM</label><pre>${esc(r.response)}</pre>`:""}
       ${r.error?`<label style="color:var(--err)">Ошибка</label><pre>${esc(r.error)}</pre>`:""}
-      ${r.llm_messages&&r.llm_messages.length>1?`<label>Контекст, отправленный в LLM (${r.llm_messages.length} сообщ.)</label><pre>${r.llm_messages.map(m=>`[${m.role}] ${(m.content||"").slice(0,300)}`).join("\n")}</pre>`:""}`;
+      ${r.llm_messages&&r.llm_messages.length?`<label>Контекст, отправленный в LLM (${r.llm_messages.length} сообщ.) <button class="ghost" onclick="copyCtx()">📋 Скопировать всё</button></label><pre id="ctxPre" style="max-height:480px;overflow:auto">${r.llm_messages.map(m=>`[${m.role}] ${esc(m.content||"")}`).join("\n\n")}</pre>`:""}`;
     $("modal").style.display="flex";
   }catch(e){alert("Не удалось открыть запрос: "+e.message);}
 }
+function copyCtx(){const el=document.getElementById("ctxPre");if(!el)return;navigator.clipboard.writeText(el.textContent).then(()=>alert("Контекст скопирован в буфер"));}
 function closeModal(){$("modal").style.display="none";}
 document.addEventListener("keydown",e=>{if(e.key==="Escape")closeModal();});
 

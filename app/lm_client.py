@@ -61,7 +61,27 @@ class LMStudioClient:
 
         try:
             data = r.json()
-            text = data["choices"][0]["message"]["content"] or ""
+            ch0 = (data.get("choices") or [{}])[0]
+            msg = ch0.get("message") or {}
+            # ВАЖНО: reasoning-модели (DeepSeek-R1, Qwen3-thinking и т.п.)
+            # кладут текст в reasoning_content, а content оставляют пустым;
+            # LM Studio при переполнении контекста может вернуть choices=[]
+            text = (msg.get("content") or "").strip()
+            if not text:
+                text = (msg.get("reasoning_content")
+                        or msg.get("reasoning")
+                        or msg.get("thinking") or "").strip()
+            sr = ch0.get("stop_reason") or ch0.get("finish_reason")
+            if not data.get("choices"):
+                raise LMStudioError(
+                    "LM Studio вернул пустой choices — модель не сгенерировала "
+                    "ответ (проверьте n_ctx/контекст в настройках сервера)")
+            if not text and sr in ("length", "max_tokens"):
+                raise LMStudioError(
+                    "Модель исчерпала лимит токенов без текста ответа "
+                    "(stop_reason=length); увеличьте max_tokens/n_ctx")
+        except LMStudioError:
+            raise
         except Exception as e:
             raise LMStudioError(f"Некорректный ответ LM Studio: {e}") from e
 
@@ -81,9 +101,8 @@ class LMStudioClient:
             "model": data.get("model") or payload["model"],
         }
         # диагностика обрезки ответа модели (stop_reason из LM Studio)
-        ch0 = (data.get("choices") or [{}])[0]
-        sr = ch0.get("stop_reason") or ch0.get("finish_reason")
-        if sr == "max_tokens" or (tc and p.max_tokens and tc >= p.max_tokens):
+        if sr == "max_tokens" or sr == "length" or \
+                (tc and p.max_tokens and tc >= p.max_tokens):
             out["truncated"] = True
             out["stop_reason"] = sr or "max_tokens"
         return out
