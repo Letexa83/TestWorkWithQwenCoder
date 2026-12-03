@@ -98,7 +98,8 @@ class QueueWorker(threading.Thread):
                 # в конец очереди и будет повторена (как ошибка)
                 raise LMStudioError("LM Studio вернул пустой ответ")
             self.db.mark_done(req["id"], result["text"],
-                              result["tokens_prompt"], result["tokens_completion"])
+                              result["tokens_prompt"], result["tokens_completion"],
+                              attempts=attempts)
             if result.get("truncated"):
                 # ответ обрезан лимитом max_tokens — фиксируем для диагностики
                 prof = settings.active()

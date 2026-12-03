@@ -457,15 +457,22 @@ class DB:
         self.execute("UPDATE requests SET messages=? WHERE id=?",
                      (messages_json, rid))
 
-    def mark_done(self, rid: str, response: str, tp: int, tc: int) -> None:
+    def mark_done(self, rid: str, response: str, tp: int, tc: int,
+                  attempts: int | None = None) -> None:
         """done — только при непустом ответе (защита от «выполнено без ответа»)."""
         if not (response or "").strip():
             raise ValueError("Пустой ответ LLM нельзя сохранять как done")
+        att_sql = ", attempts=?" if attempts is not None else ""
+        params: list = [response, tp, tc, tp + tc]
+        if attempts is not None:
+            params.append(attempts)
+        params += [now_iso(), rid]
         self.execute(
-            "UPDATE requests SET status='done', response=?, prompt_full=COALESCE(prompt_full, prompt), "
-            "tokens_prompt=?, tokens_completion=?, tokens_total=?, error=NULL, finished_at=?, position=NULL "
-            "WHERE id=?",
-            (response, tp, tc, tp + tc, now_iso(), rid),
+            f"UPDATE requests SET status='done', response=?, "
+            f"prompt_full=COALESCE(prompt_full, prompt), "
+            f"tokens_prompt=?, tokens_completion=?, tokens_total=?{att_sql}, "
+            f"error=NULL, finished_at=?, position=NULL WHERE id=?",
+            tuple(params),
         )
         self.refresh_positions()  # заявка ушла из очереди -> сдвиг номеров
 
