@@ -15,6 +15,7 @@ input,select,button{width:100%;padding:8px 10px;border-radius:6px;border:1px sol
 input,select{border-color:#2b3650}
 button{background:var(--acc);border:none;color:#fff;font-weight:600;cursor:pointer;width:auto;padding:8px 16px;margin-top:10px}
 button.secondary{background:#2b3650}
+button.danger{background:#b3404a}
 table{width:100%;border-collapse:collapse;font-size:13px}th,td{padding:6px 8px;border-bottom:1px solid #232c42;text-align:left}
 code{background:#0d1220;padding:2px 6px;border-radius:4px;word-break:break-all}
 .msg{margin-top:10px;font-size:13px;white-space:pre-wrap}.msg.ok{color:var(--ok)}.msg.err{color:var(--err)}
@@ -121,6 +122,7 @@ td.mono,code{font-family:Consolas,Menlo,monospace}
       <div><label>Дата по</label><input type="date" id="aTo" onchange="ARCH.page=0;loadArchive()"></div>
       <button class="secondary" onclick="loadArchive()">↻ Обновить</button>
       <button onclick="restoreSelected()">♻ Вернуть из архива</button>
+      <button class="danger" onclick="deleteSelectedArch()">🗑 Удалить из архива</button>
       <span id="selCnt2" style="color:var(--acc);font-weight:600"></span>
     </div>
     <div class="tblwrap"><table>
@@ -211,10 +213,13 @@ async function loadTokens(){
 async function revoke(id){await api("/api/admin/tokens/"+id,{method:"DELETE"});loadTokens();fillTokenFilter();}
 async function loadStats(){
   const s=await api("/api/admin/stats");
+  let aq="";
+  try{const a=await api("/api/stats/avg-queue-time");aq=`<tr><td>Среднее время в очереди (сегодня)</td><td><b>${fmtDur(a.avg_queue_seconds)}</b> <span style="color:#8aa">(запросов: ${a.requests_today})</span></td></tr>`;}catch(e){}
   $("stats").innerHTML=`<table><tr><td>В очереди</td><td><b>${s.queued}</b></td></tr>
    <tr><td>Обрабатывается</td><td><b>${s.processing}</b></td></tr>
    <tr><td>Выполнено</td><td><b>${s.done}</b></td></tr>
    <tr><td>Ошибок</td><td><b>${s.failed}</b></td></tr>
+   ${aq}
    <tr><td>Токенов всего</td><td><b>${s.tokens_total}</b> (prompt ${s.tokens_prompt} + completion ${s.tokens_completion})</td></tr></table>`;
 }
 
@@ -454,6 +459,17 @@ async function restoreSelected(){
     ARCH.sel.clear();REQ.sel.clear();
     ARCH.page=0;loadArchive();REQ.page=0;loadRequests();loadUsers();
   }catch(e){say("archMsg","Ошибка восстановления: "+e.message,false);}
+}
+async function deleteSelectedArch(){
+  const ids=[...document.querySelectorAll(".ckArch:checked")].map(c=>c.dataset.id);
+  if(!ids.length){say("archMsg","Отметьте заявки в архиве, которые нужно удалить безвозвратно.",false);return;}
+  if(!confirm(`Удалить ${ids.length} заявок(ы) из архива безвозвратно? JSON-файлы архива на сервере останутся.`))return;
+  try{
+    const r=await api("/api/admin/archive/delete",{method:"POST",body:JSON.stringify({request_ids:ids})});
+    say("archMsg",`✔ Удалено из архива: ${r.deleted}`);
+    ids.forEach(i=>ARCH.sel.delete(i));
+    loadArchive();loadUsers();
+  }catch(e){say("archMsg","Ошибка удаления: "+e.message,false);}
 }
 function archPage(dir){
   const next=ARCH.page+dir;

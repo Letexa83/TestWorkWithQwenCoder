@@ -540,6 +540,20 @@ def create_app(data_dir: Optional[Path] = None,
         restored = state.db.restore_requests(body.request_ids)
         return {"restored": len(restored), "ids": [r["id"] for r in restored]}
 
+    @app.post("/api/admin/archive/delete")
+    def delete_archive(body: ArchiveIn, _: dict = Depends(require_admin)):
+        """Навсегда удалить заявки из архива (из БД; JSON-файлы остаются)."""
+        deleted = state.db.delete_archived(body.request_ids)
+        return {"deleted": len(deleted), "ids": [d["id"] for d in deleted]}
+
+    @app.get("/api/stats/avg-queue-time")
+    def avg_queue_time(_: dict = Depends(require_admin)):
+        """Среднее время ожидания в очереди по запросам за текущий день.
+
+        Если за сегодня запросов не было — avg_queue_seconds = 0.
+        """
+        return state.db.avg_queue_time_today()
+
     # ------------------------------------------------------- user analytics
     @app.get("/api/admin/users")
     def admin_users(_: dict = Depends(require_admin)):

@@ -513,6 +513,49 @@ class DB:
                    tokens_total=tot["t"])
         return out
 
+    def avg_queue_time_today(self) -> dict[str, Any]:
+        """Среднее время ожидания в очереди по запросам за текущий день.
+
+        Время в очереди = created_at -> llm_started_at (для ещё не отданных
+        в LLM — до текущего момента). Если за сегодня запросов не было — 0.
+        Учитываются и архивные заявки за сегодня.
+        """
+        day = datetime.now().date().isoformat()
+        rows = self.query(
+            "SELECT created_at, llm_started_at, started_at, finished_at "
+            "FROM requests WHERE date(created_at)=date(?) "
+            "UNION ALL "
+            "SELECT created_at, llm_started_at, started_at, finished_at "
+            "FROM archived_requests WHERE date(created_at)=date(?)",
+            (day, day),
+        )
+        now = datetime.now(timezone.utc)
+        vals: list[float] = []
+        for r in rows:
+            created = self._parse_dt(r["created_at"])
+            if created is None:
+                continue
+            if created.tzinfo is None:
+                created = created.replace(tzinfo=timezone.utc)
+            end = (self._parse_dt(r["llm_started_at"])
+                   or self._parse_dt(r["started_at"]))
+            if end is not None and end.tzinfo is None:
+                end = end.replace(tzinfo=timezone.utc)
+            if end is None:
+                # заявка ещё в очереди (или отменена до LLM) — считаем до конца
+                fin = self._parse_dt(r["finished_at"])
+                if fin is not None:
+                    if fin.tzinfo is None:
+                        fin = fin.replace(tzinfo=timezone.utc)
+                    end = fin
+                else:
+                    end = now
+            vals.append(max((end - created).total_seconds(), 0.0))
+        avg = round(sum(vals) / len(vals), 2) if vals else 0.0
+        return {"avg_queue_seconds": avg,
+                "avg_queue_time_hms": self._hms(avg),
+                "requests_today": len(vals)}
+
     def list_requests(self, status: Optional[str] = None,
                      token_id: Optional[str] = None, limit: int = 100,
                      offset: int = 0, date_from: Optional[str] = None,
@@ -728,6 +771,30 @@ class DB:
                              now_iso(), now_iso()))
                 restored.append(row)
         return restored
+
+    def delete_archived(self, rids: list[str]) -> list[dict[str, Any]]:
+        """Навсегда удалить заявки из архива (без возврата в requests)."""
+        deleted: list[dict[str, Any]] = []
+        with self.tx() as c:
+            for rid in rids:
+                r = c.execute("SELECT * FROM archived_requests WHERE id=?",
+                              (rid,)).fetchone()
+                if not r:
+                    continue
+                c.execute("DELETE FROM archived_requests WHERE id=?", (rid,))
+                deleted.append(dict(r))
+            # чистим диалоги без сообщений (с учётом удалённых из архива)
+            for cid in {d.get("conversation_id") for d in deleted
+                        if d.get("conversation_id")}:
+                left = c.execute(
+                    "SELECT COUNT(*) AS cc FROM requests "
+                    "WHERE conversation_id=?", (cid,)).fetchone()
+                arch_left = c.execute(
+                    "SELECT COUNT(*) AS cc FROM archived_requests "
+                    "WHERE conversation_id=?", (cid,)).fetchone()
+                if left and arch_left and left[0] == 0 and arch_left[0] == 0:
+                    c.execute("DELETE FROM conversations WHERE id=?", (cid,))
+        return deleted
 
     # ---------------------------------------------------------- conversations
     def create_conversation(self, cid: str, token_id: str,

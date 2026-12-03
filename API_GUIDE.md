@@ -206,6 +206,13 @@ curl -X POST http://localhost:8000/api/admin/profiles \
 - `GET /api/admin/archive?token_id=&date_from=&date_to=&limit=&offset=` — просмотр архива + список файлов
 - `GET /api/admin/archive/files/{fname}` — скачать JSON-файл архива
 - `POST /api/admin/archive/restore` — вернуть заявки из архива в историю (`{"request_ids":[...]}`)
+- `POST /api/admin/archive/delete` — безвозвратно удалить заявки из архивной таблицы БД
+  (`{"request_ids":[...]}`); JSON-файлы архива на диске при этом сохраняются. Ответ: `{"deleted": N, "ids": [...]}`
+
+### 4.3.1. Среднее время ожидания в очереди
+- `GET /api/stats/avg-queue-time` — среднее по заявкам **текущего дня** (включая архивные):
+  ответ `{"avg_queue_seconds": 12.5, "avg_queue_time_hms": "0м 13с", "requests_today": 8}`;
+  если запросов за сегодня не было — `avg_queue_seconds = 0`.
 
 ### 4.4. Аналитика по пользователям (клиентам токенов)
 - `GET /api/admin/users` — свод по каждому токену: всего запросов (включая архив),
@@ -280,5 +287,7 @@ ask("Как меня зовут?", conv)   # модель помнит имя
 | GET | /api/admin/archive | admin | Просмотр архива |
 | GET | /api/admin/archive/files/{fname} | admin | Скачать файл архива |
 | POST | /api/admin/archive/restore | admin | Вернуть из архива |
+| POST | /api/admin/archive/delete | admin | Удалить из архива навсегда |
+| GET | /api/stats/avg-queue-time | admin | Среднее время в очереди за сегодня |
 | GET | /api/admin/users | admin | Аналитика по клиентам |
 | GET | /api/admin/users/{id} | admin | Подробности по клиенту |

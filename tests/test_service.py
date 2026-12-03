@@ -801,6 +801,57 @@ class TestInjectionAndTimings(GatewayTest):
         self.assertIsNotNone(det["timings"]["llm_seconds"])
         self.assertEqual(det["response"], res["response"])
 
+    def test_16_avg_queue_time(self):
+        A = {"Authorization": "Bearer admin-test"}
+        code, body = self.req("GET", "/api/stats/avg-queue-time", headers=A)
+        self.assertEqual(code, 200)
+        self.assertIn("avg_queue_seconds", body)
+        self.assertIn("requests_today", body)
+        # за текущий день в ходе тестов заявки уже есть -> среднее >= 0
+        self.assertGreaterEqual(body["avg_queue_seconds"], 0)
+        self.assertGreaterEqual(body["requests_today"], 1)
+        # без админ-токена — отказ
+        code, _ = self.req("GET", "/api/stats/avg-queue-time")
+        self.assertIn(code, (401, 403))
+
+    def test_17_archive_delete(self):
+        A = {"Authorization": "Bearer admin-test"}
+        H = {"Authorization": f"Bearer {self.token}"} if hasattr(self, "token") else None
+        if H is None:
+            code, body = self.req("POST", "/api/admin/tokens",
+                                  json={"name": "archdel"}, headers=A)
+            H = {"Authorization": f"Bearer {body['token']}"}
+        code, body = self.req("POST", "/api/query", json={"prompt": "удали меня"},
+                              headers=H)
+        rid = body["request_id"]
+        deadline = time.time() + 30
+        while time.time() < deadline:
+            _, res = self.req("GET", f"/api/query/{rid}", headers=H)
+            if res["status"] in ("done", "failed"):
+                break
+            time.sleep(0.3)
+        self.assertEqual(res["status"], "done", res)
+        # архивируем
+        code, body = self.req("POST", "/api/admin/archive",
+                              json={"request_ids": [rid]}, headers=A)
+        self.assertEqual(code, 200, body)
+        _, lst = self.req("GET", "/api/admin/archive?limit=500", headers=A)
+        self.assertIn(rid, [r["id"] for r in lst["items"]])
+        # удаляем из архива навсегда
+        code, body = self.req("POST", "/api/admin/archive/delete",
+                              json={"request_ids": [rid]}, headers=A)
+        self.assertEqual(code, 200, body)
+        self.assertEqual(body["deleted"], 1)
+        _, lst = self.req("GET", "/api/admin/archive?limit=500", headers=A)
+        self.assertNotIn(rid, [r["id"] for r in lst["items"]])
+        # карточка больше не находится ни в очереди, ни в архиве
+        code, _ = self.req("GET", f"/api/admin/requests/{rid}", headers=A)
+        self.assertEqual(code, 404)
+        # повторное удаление несуществующего — 0
+        code, body = self.req("POST", "/api/admin/archive/delete",
+                              json={"request_ids": [rid]}, headers=A)
+        self.assertEqual((code, body["deleted"]), (200, 0))
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
