@@ -221,3 +221,9 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# AI Gateway Service runtime data
+app/data/
+*.db
+*.db-wal
+*.db-shm
