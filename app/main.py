@@ -89,18 +89,6 @@ def create_app(data_dir: Optional[Path] = None,
     _ensure_admin_token(state.settings)
     db_path = state.settings.db_path or str(data_dir / "service.db")
     state.db = DB(db_path)
-    archive_dir = Path(db_path).parent / "archive"
-
-    def write_archive_json(rows: list[dict]) -> str:
-        """Сохранить архивированные заявки в JSON-файл; вернуть имя файла."""
-        import json as _json
-        archive_dir.mkdir(parents=True, exist_ok=True)
-        ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-        fname = f"archive_{ts}_{uuid.uuid4().hex[:6]}.json"
-        payload = {"archived_at": ts, "count": len(rows), "requests": rows}
-        with open(archive_dir / fname, "w", encoding="utf-8") as f:
-            _json.dump(payload, f, ensure_ascii=False, indent=2, default=str)
-        return fname
 
     @asynccontextmanager
     async def lifespan(_: FastAPI):
@@ -506,11 +494,9 @@ def create_app(data_dir: Optional[Path] = None,
         if pending:
             raise HTTPException(400, "Нельзя архивировать заявки в очереди: "
                                      + ", ".join(p[:8] for p in pending))
-        preview = [state.db.get_request(r) for r in body.request_ids]
-        preview = [p for p in preview if p]
-        fname = write_archive_json(preview)
-        moved = state.db.archive_requests(body.request_ids, fname)
-        return {"archived": len(moved), "archive_file": fname,
+        moved = state.db.archive_requests(body.request_ids)
+        batch = moved[0]["archive_batch"] if moved else None
+        return {"archived": len(moved), "archive_batch": batch,
                 "ids": [m["id"] for m in moved]}
 
     @app.get("/api/admin/archive")
@@ -522,18 +508,18 @@ def create_app(data_dir: Optional[Path] = None,
         limit = max(1, min(limit, 500))
         total, rows = state.db.list_archived(token_id, date_from, date_to,
                                              limit, offset)
-        files = sorted(str(p.name) for p in archive_dir.glob("*.json")) \
-            if archive_dir.exists() else []
-        return {"total": total, "items": rows, "files": files}
+        batches = state.db.list_archive_batches()
+        return {"total": total, "items": rows, "batches": batches}
 
-    @app.get("/api/admin/archive/files/{fname}")
-    def archive_file(fname: str, _: dict = Depends(require_admin)):
-        if "/" in fname or "\\" in fname or ".." in fname:
-            raise HTTPException(400, "Некорректное имя файла")
-        p = archive_dir / fname
-        if not p.exists():
-            raise HTTPException(404, "Файл архива не найден")
-        return FileResponse(p, media_type="application/json", filename=fname)
+    @app.get("/api/admin/archive/batches/{batch_id}")
+    def archive_batch(batch_id: str, _: dict = Depends(require_admin)):
+        """Снимок партии архива (JSON) — хранится в БД, файлы не используются."""
+        data = state.db.get_archive_batch(batch_id)
+        if not data:
+            raise HTTPException(404, "Партия архива не найдена")
+        return JSONResponse(data["data"],
+                            headers={"Content-Disposition":
+                                     f'attachment; filename="{batch_id}.json"'})
 
     @app.post("/api/admin/archive/restore")
     def restore_archive(body: ArchiveIn, _: dict = Depends(require_admin)):

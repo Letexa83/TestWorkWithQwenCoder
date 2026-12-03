@@ -388,8 +388,8 @@ class GatewayTest(unittest.TestCase):
                             json={"request_ids": ids[:2]}, headers=A)
         self.assertEqual(code, 200, ar)
         self.assertEqual(ar["archived"], 2)
-        fname = ar["archive_file"]
-        self.assertTrue(fname.endswith(".json"))
+        batch = ar["archive_batch"]
+        self.assertTrue(batch and batch.startswith("batch_"))
 
         # пустой список id отклоняется (валидация)
         code, _ = self.req("POST", "/api/admin/archive",
@@ -409,7 +409,7 @@ class GatewayTest(unittest.TestCase):
                              headers=A)
         self.assertEqual(code, 200)
         self.assertEqual(lst["total"], 2)
-        self.assertIn(fname, lst["files"])
+        self.assertIn(batch, [b["batch_id"] for b in lst["batches"]])
         today = time.strftime("%Y-%m-%d")
         code, lst = self.req("GET",
                              f"/api/admin/archive?date_from={today}&date_to={today}",
@@ -420,23 +420,22 @@ class GatewayTest(unittest.TestCase):
                              headers=A)
         self.assertEqual(lst["total"], 0, "фильтр по дате не работает")
 
-        # JSON-файл архива скачивается и содержит полные записи
-        code, payload = self.req("GET", "/api/admin/archive/files/" + fname,
+        # снимок партии хранится в БД и отдаётся как JSON
+        code, payload = self.req("GET", "/api/admin/archive/batches/" + batch,
                                  headers=A)
-        async def _raw():
-            r = await self.client.get("/api/admin/archive/files/" + fname,
-                                      headers=A)
-            return r.status_code, r.json()
-        code, payload = run(_raw())
         self.assertEqual(code, 200)
         self.assertEqual(payload["count"], 2)
         self.assertEqual({r["id"] for r in payload["requests"]}, set(ids[:2]))
         self.assertTrue(all(r["response"].startswith("Эхо:")
                             for r in payload["requests"]))
-        # защита от path traversal
-        code, _ = self.req("GET", "/api/admin/archive/files/..%2Fservice.db",
+        # несуществующая партия -> 404
+        code, _ = self.req("GET", "/api/admin/archive/batches/nope",
                            headers=A)
-        self.assertIn(code, (400, 404))
+        self.assertEqual(code, 404)
+        # файлы на диске больше не плодятся: архив целиком в БД
+        arch_dir = Path(self.tmp.name) / "archive"
+        self.assertFalse(arch_dir.exists(),
+                         "каталог файлов архива не должен создаваться")
 
         # детали архивной заявки доступны админу
         code, det = self.req("GET", "/api/admin/requests/" + ids[0], headers=A)

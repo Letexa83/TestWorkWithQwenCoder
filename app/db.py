@@ -79,7 +79,15 @@ CREATE TABLE IF NOT EXISTS archived_requests (
     injection_matches TEXT,
     suspended_at      TEXT,
     archived_at    TEXT NOT NULL,
-    archive_file   TEXT NOT NULL          -- JSON-файл архива, где лежит запись
+    archive_batch  TEXT                    -- идентификатор партии архивации
+);
+
+-- Партии архивации (вместо JSON-файлов на диске)
+CREATE TABLE IF NOT EXISTS archive_batches (
+    batch_id     TEXT PRIMARY KEY,
+    created_at   TEXT NOT NULL,
+    count        INTEGER NOT NULL,
+    payload      TEXT NOT NULL             -- полный снимок заявок в формате JSON
 );
 
 CREATE INDEX IF NOT EXISTS ix_requests_status ON requests(status);
@@ -133,6 +141,12 @@ class DB:
                  if self.has_table("archived_requests") else set())
         if acols and "prompt_full" not in acols:
             self.execute("ALTER TABLE archived_requests ADD COLUMN prompt_full TEXT")
+        # миграция «архив в JSON-файлах» -> «архив в БД»:
+        # добавляем archive_batch и импортируем старые файлы из <db>/archive/
+        if acols and "archive_batch" not in acols:
+            self.execute(
+                "ALTER TABLE archived_requests ADD COLUMN archive_batch TEXT")
+        self._import_legacy_archive_files()
         # замеры времени (очередь / LLM / всего) для старых БД
         for cn in ("llm_started_at", "llm_finished_at"):
             if cn not in cols:
@@ -663,15 +677,31 @@ class DB:
         return tot
 
     # -------------------------------------------------------------- archive
-    def archive_requests(self, rids: list[str],
-                         archive_file: str) -> list[dict[str, Any]]:
-        """Перенести заявки из requests в archived_requests. Возвращает строки."""
-        moved: list[dict[str, Any]] = []
-        ts = now_iso()
-        with self.tx() as c:
-            return self._archive_locked(c, rids, ts, archive_file)
+    def archive_requests(self, rids: list[str]) -> list[dict[str, Any]]:
+        """Перенести заявки из requests в archived_requests (архив в БД).
 
-    def _archive_locked(self, c, rids, ts, archive_file):
+        Каждая партия архивации дополнительно сохраняется целиком (JSON-снимок)
+        в таблицу archive_batches — отдельные файлы на диске не создаются.
+        Возвращает перемещённые строки.
+        """
+        import json as _json
+        import uuid as _uuid
+        ts = now_iso()
+        batch_id = f"batch_{datetime.now(timezone.utc):%Y%m%dT%H%M%SZ}_{_uuid.uuid4().hex[:6]}"
+        with self.tx() as c:
+            moved = self._archive_locked(c, rids, ts, batch_id)
+            if not moved:
+                return []
+            payload = _json.dumps(
+                {"archived_at": ts, "count": len(moved), "requests": moved},
+                ensure_ascii=False, indent=2, default=str)
+            c.execute(
+                "INSERT OR REPLACE INTO archive_batches"
+                "(batch_id, created_at, count, payload) VALUES(?,?,?,?)",
+                (batch_id, ts, len(moved), payload))
+        return moved
+
+    def _archive_locked(self, c, rids, ts, batch_id):
         moved: list[dict[str, Any]] = []
         for rid in rids:
             cur = c.execute("SELECT * FROM requests WHERE id=?", (rid,))
@@ -693,10 +723,11 @@ class DB:
             vals = [row.get(cn) for cn in cols]
             c.execute(
                 "INSERT OR REPLACE INTO archived_requests(" +
-                ",".join(cols) + ", archived_at, archive_file) "
+                ",".join(cols) + ", archived_at, archive_batch) "
                 "VALUES(" + ",".join(["?"] * len(cols)) + ",?,?)",
-                tuple(vals) + (ts, archive_file),
+                tuple(vals) + (ts, batch_id),
             )
+            row["archive_batch"] = batch_id
             c.execute("DELETE FROM requests WHERE id=?", (rid,))
             moved.append(row)
         # чистим диалоги, в которых не осталось сообщений
@@ -707,6 +738,63 @@ class DB:
             if left and left[0] == 0:
                 c.execute("DELETE FROM conversations WHERE id=?", (cid,))
         return moved
+
+    def _import_legacy_archive_files(self) -> int:
+        """Однократная миграция: старые JSON-файлы архива (<db>/archive/*.json)
+        импортируются в таблицу archive_batches, сами файлы помечаются
+        импортированными (переносятся в <db>/archive/_imported/)."""
+        import json as _json
+        arch_dir = Path(self.path).parent / "archive"
+        if not arch_dir.exists():
+            return 0
+        imported = 0
+        for p in sorted(arch_dir.glob("*.json")):
+            try:
+                with open(p, encoding="utf-8") as f:
+                    payload = _json.load(f)
+            except Exception:
+                continue
+            batch_id = p.stem
+            self.execute(
+                "INSERT OR IGNORE INTO archive_batches"
+                "(batch_id, created_at, count, payload) VALUES(?,?,?,?)",
+                (batch_id, str(payload.get("archived_at") or ""),
+                 int(payload.get("count") or len(payload.get("requests", []))),
+                 _json.dumps(payload, ensure_ascii=False)))
+            # проставляем партиям архивированных заявок ссылку на batch_id
+            for req in payload.get("requests", []):
+                if req.get("id"):
+                    self.execute(
+                        "UPDATE archived_requests SET archive_batch=? "
+                        "WHERE id=? AND archive_batch IS NULL",
+                        (batch_id, req["id"]))
+            try:  # переносим файл, чтобы не импортировать повторно
+                dst_dir = arch_dir / "_imported"
+                dst_dir.mkdir(exist_ok=True)
+                p.rename(dst_dir / p.name)
+            except OSError:
+                pass
+            imported += 1
+        return imported
+
+    def list_archive_batches(self) -> list[dict[str, Any]]:
+        rows = self.query(
+            "SELECT batch_id, created_at, count FROM archive_batches "
+            "ORDER BY created_at DESC")
+        return [dict(r) for r in rows]
+
+    def get_archive_batch(self, batch_id: str) -> Optional[dict[str, Any]]:
+        r = self.one("SELECT * FROM archive_batches WHERE batch_id=?",
+                     (batch_id,))
+        if not r:
+            return None
+        d = dict(r)
+        try:
+            import json as _json
+            d["data"] = _json.loads(d.pop("payload"))
+        except Exception:
+            d["data"] = None
+        return d
 
     def list_archived(self, token_id: Optional[str] = None,
                       date_from: Optional[str] = None,
@@ -728,7 +816,7 @@ class DB:
             "SELECT a.id, a.token_id, t.name AS token_name, a.conversation_id, "
             "a.model, a.status, a.attempts, a.error, a.created_at, a.finished_at, "
             "a.tokens_prompt, a.tokens_completion, a.tokens_total, a.archived_at, "
-            "a.archive_file, SUBSTR(a.prompt,1,200) AS prompt_preview "
+            "a.archive_batch, SUBSTR(a.prompt,1,200) AS prompt_preview "
             f"FROM archived_requests a LEFT JOIN tokens t ON t.id=a.token_id {wsql} "
             "ORDER BY a.archived_at DESC, a.created_at DESC LIMIT ? OFFSET ?",
             tuple(params) + (limit, offset),

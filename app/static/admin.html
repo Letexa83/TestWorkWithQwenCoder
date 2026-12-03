@@ -290,10 +290,10 @@ function selectedReqIds(){return [...document.querySelectorAll(".ckReq:checked")
 async function archiveSelected(){
   const ids=selectedReqIds();
   if(!ids.length){say("reqMsg","Отметьте чекбоксом заявки (только выполненные/с ошибкой), которые нужно убрать в архив.",false);return;}
-  if(!confirm(`Архивировать ${ids.length} заявок? Они переместятся в JSON-файл архива и исчезнут из основной таблицы.`))return;
+  if(!confirm(`Архивировать ${ids.length} заявок? Они переместятся в БД-архив и исчезнут из основной таблицы.`))return;
   try{
     const r=await api("/api/admin/archive",{method:"POST",body:JSON.stringify({request_ids:ids})});
-    say("reqMsg",`✔ В архив помещено: ${r.archived} (файл ${r.archive_file})`);
+    say("reqMsg",`✔ В архив помещено: ${r.archived} (партия ${r.archive_batch||"—"})`);
     REQ.sel.clear();ARCH.sel.clear();
     REQ.page=0;loadRequests();loadArchive();loadUsers();loadStats();fillTokenFilter();
   }catch(e){say("reqMsg","Ошибка архивации: "+e.message,false);}
@@ -435,13 +435,13 @@ async function loadArchive(){
         <td>${r.tokens_total!=null?`${r.tokens_prompt??0}/${r.tokens_completion??0}/${r.tokens_total}`:"—"}</td>
         <td>${(r.created_at||"").replace("T"," ").slice(5,19)}</td>
         <td>${(r.archived_at||"").replace("T"," ").slice(5,19)}</td>
-        <td class="mono"><a href="/api/admin/archive/files/${encodeURIComponent(r.archive_file)}" target="_blank" onclick="event.stopPropagation()" title="Скачать JSON">${esc((r.archive_file||"").slice(-24))}</a></td>
+        <td class="mono"><a href="/api/admin/archive/batches/${encodeURIComponent(r.archive_batch||"")}" target="_blank" onclick="event.stopPropagation()" title="Скачать снимок партии (JSON)">${esc((r.archive_batch||"—"))}</a></td>
       </tr>`).join(""):`<tr><td colspan="9">Архив пуст. Отметьте выполненные заявки в таблице очереди и нажмите «Архивировать».</td></tr>`;
     $("ckAllA").checked=d.items.length>0&&d.items.every(r=>ARCH.sel.has(r.id));
     const from=ARCH.total?ARCH.page*limit+1:0,to=Math.min(ARCH.page*limit+limit,ARCH.total);
     $("archPageInfo").textContent=`${from}–${to} из ${ARCH.total}`;
     syncSelCount();
-    $("archFiles").innerHTML=(d.files||[]).length?("Файлы архива: "+d.files.map(f=>`<a href="/api/admin/archive/files/${encodeURIComponent(f)}" target="_blank"><code>${esc(f)}</code></a>`).join(" ")).replace(/ /g,"&nbsp;"):"";
+    $("archFiles").innerHTML=(d.batches||[]).length?("Партии архива (в БД): "+d.batches.map(b=>`<a href="/api/admin/archive/batches/${encodeURIComponent(b.batch_id)}" target="_blank"><code>${esc(b.batch_id)}</code> (${b.count})</a>`).join(" ")).replace(/ /g,"&nbsp;"):"";
     say("archMsg","",true);
   }catch(e){say("archMsg","Ошибка загрузки архива: "+e.message,false);}
 }
